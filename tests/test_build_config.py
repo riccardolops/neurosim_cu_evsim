@@ -57,4 +57,4 @@ def test_build_preserves_environment_and_uses_platform_flags(monkeypatch, platfo
     assert '_patch_pytorch_list_inl_header' not in values
     sources = captured['extension']['sources']
     assert any(str(s).endswith('evsim_graca_kernel.cu') for s in sources)
-    assert len(sources) == 4
+    assert len(sources) == 5
