@@ -5,7 +5,7 @@ Algorithms are implemented as fused CUDA kernels with warp-level aggregation.
 
 ✨ EventSimulator mode achieves **~11× better throughput** and **~10× lower latency** than [rpg_vid2e](https://github.com/uzh-rpg/rpg_vid2e) esim CUDA implementation. Check [Quickstart](#quick-start)
 
-🚀 VoltmeterSimulator mode achieves **~250×–675× faster** than [Lin et al., *DVS-Voltmeter*, ECCV 2022](https://github.com/Lynn0306/DVS-Voltmeter) (~21,000 calls/s vs. 31 calls/s CPU / 84 calls/s GPU). Check [DVS-Voltmeter](#dvs-voltmeter-stochastic-model)
+🚀 VoltmeterSimulator mode achieves **~240×–650× faster** than [Lin et al., *DVS-Voltmeter*, ECCV 2022](https://github.com/Lynn0306/DVS-Voltmeter) (~20,000 calls/s vs. 31 calls/s CPU / 84 calls/s GPU). Check [DVS-Voltmeter](#dvs-voltmeter-stochastic-model)
 
 🚀 GracaDVSSimulator mode implements the physically-realistic model from [Graca & Delbruck, *Towards a physically realistic computationally efficient DVS pixel model*, 2025](https://arxiv.org/abs/2505.07386). Check [Graca DVS Model](#graca-dvs-model)
 
@@ -22,7 +22,7 @@ Algorithms are implemented as fused CUDA kernels with warp-level aggregation.
     <em>Example event simulation using DVSVoltmeterSimulator on a real video</em>
 </p>
 
-**Forward latency at 640×480 on an RTX 4090:** `single` ~21 µs · `multi` ~22 µs · `voltmeter` ~25 µs — all **much faster** than the corresponding reference implementations. See [Benchmarking](#benchmarking) for details.
+**Forward latency at 640×480 on an RTX 4090:** `single` ~21 µs · `multi` ~27 µs · `voltmeter` ~29 µs — all **much faster** than the corresponding reference implementations. See [Benchmarking](#benchmarking) for details.
 
 ## Contents
 
@@ -92,7 +92,7 @@ pip install -e ".[dev]"
 
 ## Quick start
 
-> **Input format.** All simulators take **linear** frames. `EventSimulator` applies `log()` internally, so any positive scale like `[0, 1]` or `[0, 255]` works. `DVSVoltmeterSimulator` expects the `[0, 255]` scale natively (or you can use `[0, 1]` if you pass `input_normalized=True`). `GracaDVSSimulator` is physically realistic and expects **photocurrent in Amperes** (typically `1e-15` to `1e-12`).
+> **Input format.** All simulators take **linear-intensity** frames, positive values. `EventSimulator` is scale-invariant — any positive range works (`[0, 1]`, `[0, 255]`, ...); the kernel applies `log()` internally. `DVSVoltmeterSimulator` expects **0–255** natively (its `k` params are calibrated to that scale), or pass `input_normalized=True` to feed it `[0, 1]` directly. `GracaDVSSimulator` is physically realistic and expects **photocurrent in Amperes** (typically `1e-15` to `1e-12`).
 
 ```python
 import torch
@@ -149,7 +149,7 @@ beyond the cap are dropped (with a warning).
 
 ## DVS-Voltmeter (stochastic model)
 
-A separate, **stochastic** event simulator based on [Lin et al., *DVS-Voltmeter*, ECCV 2022](https://github.com/Lynn0306/DVS-Voltmeter). Each pixel's sensor voltage is modelled as **Brownian motion with drift** (paper Eq. 10/11), and events are sampled at threshold crossings — so timestamps carry realistic shot-noise jitter, and a calibrated **leakage current** produces background ON events.
+A separate, **stochastic** event simulator based on [Lin et al., *DVS-Voltmeter*, ECCV 2022](https://github.com/Lynn0306/DVS-Voltmeter). Each pixel's sensor voltage is modelled as **Brownian motion with drift** (paper Eq. 10/11), and events are sampled at threshold crossings. A calibrated **leakage current** produces background ON events.
 
 Input is **linear intensity** (0–255 — the scale the `k` params are calibrated to), not log:
 
@@ -159,6 +159,7 @@ from neurosim_cu_esim import DVSVoltmeterSimulator
 sim = DVSVoltmeterSimulator(
     width=640, height=480,
     camera_type="DVS346",     # or "DVS240"; or pass k=[k1..k6] explicitly
+    sampler="exact",          # default; or "reference" (see below)
     randomize_phase=True,     # random per-pixel leakage phase
                               # (avoids synchronised background flashes)
     leak_scale=1.0,           # 1.0=faithful; lower to suppress bg ON events
@@ -166,6 +167,8 @@ sim = DVSVoltmeterSimulator(
 )
 events = sim(frame_0_255_float.cuda(), timestamp_us)
 ```
+
+**`sampler`.** `"exact"` (the default) carries each pixel's voltage across frames and advances it with the exact law of the model's SDE, testing for crossings with a Brownian bridge. Its event rates, ON/OFF split and timing match closed-form Brownian motion at any frame interval from 100 µs to 1 s. It integrates the signal drift as `k1·ln((L1+k2)/(L0+k2))`, so a brightness step gives the same events however many frames it is split across. It is also faster than `"reference"` on the benchmark below (~1.5% on the 4090, ~7% on the 4070 Laptop), because it draws its random numbers statelessly, one Philox block per step. `"reference"` reproduces the paper's Algorithm 1 and the upstream code's statistics; `scripts/voltmeter_parity.py` checks it against upstream. It throws away the voltage's random walk at every frame boundary, so the noise shrinks as the frame rate grows. At 1 kHz, timestamp jitter is 5–20× below what the model itself predicts, and noise strong enough to give 27% OFF events gives none. It also times crossings against the drift (OFF during brightening or leakage) about 2× too early.
 
 ## Graca DVS Model (physically-realistic)
 
@@ -219,7 +222,7 @@ Verification: `python -m pytest tests/test_graca_contract.py` exercises Python c
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `image` | `torch.Tensor` | 2D `(H, W)` frame (scale depends on the simulator class; see Input format note) |
+| `image` | `torch.Tensor` | Grayscale `(H, W)` frame, positive values |
 | `timestamp_us` | `int` | Frame timestamp in microseconds |
 
 Returns a named tuple `Events(x, y, t, p)` or `None` if zero events.
@@ -250,27 +253,27 @@ python3 scripts/benchmark_esim.py --mode voltmeter --randomize-phase  # DVS-Volt
 python3 scripts/benchmark_esim.py --mode graca                        # Graca model
 ```
 
-**Reported metrics:** calls/sec (kHz), events/sec (Mev/s), events/call, mean forward latency (CUDA event timing), mean/peak GPU utilisation (`nvidia-smi` polling). Saved to `benchmarks/esim_benchmark_results.json`.
+**Reported metrics:** calls/sec (kHz), events/sec (Mev/s), events/call, mean forward latency (CUDA event timing), mean/peak GPU utilization (`nvidia-smi` polling). Saved to `benchmarks/esim_benchmark_results.json`.
 
-**Throughput on an RTX 4090** (640×480, 1000 fps timestamps, fp32, 3 trials × 1 M forwards):
-
-| mode | calls/s | latency | events/call | events/sec |
-|------|--------:|--------:|------------:|-----------:|
-| `single` — ESIM, ≤1 event/pixel/frame (default) | 47.5 kHz | 21 µs | 18 017 | 856 Mev/s |
-| `multi` — ESIM, many events/pixel (low-fps) | 46.2 kHz | 22 µs | 21 668 | 1 002 Mev/s |
-| `voltmeter` — DVS-Voltmeter stochastic | 39.3 kHz | 25 µs | 18 024 | 709 Mev/s |
-| `graca` — Graca physically-realistic | *TBD* | *TBD* | *TBD* | *TBD* |
-
-**Throughput on an RTX 4070 Laptop** (640×480, 1000 fps timestamps, fp32, 3 trials × 200 k forwards):
+**Throughput on an RTX 4090** (640×480, 1000 fps timestamps, fp32, 3 trials × 1 M forwards; voltmeter row with the default `exact` sampler, `reference` measured ~1.5% slower back to back):
 
 | mode | calls/s | latency | events/call | events/sec |
 |------|--------:|--------:|------------:|-----------:|
-| `single` — ESIM, ≤1 event/pixel/frame (default) | 37.0 kHz | 27 µs | 18 017 | 667 Mev/s |
-| `multi` — ESIM, many events/pixel (low-fps) | 33.7 kHz | 30 µs | 21 669 | 729 Mev/s |
-| `voltmeter` — DVS-Voltmeter stochastic | 21.1 kHz | 47 µs | 18 186 | 383 Mev/s |
+| `single` — ESIM, ≤1 event/pixel/frame (default) | 48.7 kHz | 21 µs | 18 017 | 878 Mev/s |
+| `multi` — ESIM, many events/pixel | 37.2 kHz | 27 µs | 21 668 | 806 Mev/s |
+| `voltmeter` — DVS-Voltmeter stochastic | 34.0 kHz | 29 µs | 18 364 | 625 Mev/s |
 | `graca` — Graca physically-realistic | *TBD* | *TBD* | *TBD* | *TBD* |
 
-Voltmeter is ~1.2–1.7× the latency of ESIM (per-pixel RNG + IG/Lévy sampling) but still tens of kHz at VGA — far above the reference PyTorch implementation (~84 Hz GPU-patched, ~31 Hz CPU).
+**Throughput on an RTX 4070 Laptop** (640×480, 1000 fps timestamps, fp32, 3 trials × 200 k forwards; voltmeter row with the default `exact` sampler, `reference` measured ~7% slower back to back):
+
+| mode | calls/s | latency | events/call | events/sec |
+|------|--------:|--------:|------------:|-----------:|
+| `single` — ESIM, ≤1 event/pixel/frame (default) | 38.3 kHz | 26 µs | 18 017 | 690 Mev/s |
+| `multi` — ESIM, many events/pixel | 28.1 kHz | 36 µs | 21 668 | 608 Mev/s |
+| `voltmeter` — DVS-Voltmeter stochastic | 20.1 kHz | 50 µs | 18 364 | 370 Mev/s |
+| `graca` — Graca physically-realistic | *TBD* | *TBD* | *TBD* | *TBD* |
+
+The voltmeter's latency is ~1.1–1.4× ESIM's on the 4090 and ~1.4–1.9× on the 4070 (per-pixel RNG + threshold-crossing sampling), but it still runs at tens of kHz at VGA — far above the reference PyTorch implementation (~84 Hz GPU-patched, ~31 Hz CPU).
 
 ### **Sanity animation** (frame + aggregated events MP4):
 

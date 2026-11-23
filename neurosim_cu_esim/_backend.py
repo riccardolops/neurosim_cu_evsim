@@ -121,6 +121,8 @@ def evsim_voltmeter_cuda(
     event_y_buf: torch.Tensor,
     event_t_buf: torch.Tensor,
     event_p_buf: torch.Tensor,
+    time_counters: torch.Tensor,
+    time_stage: torch.Tensor,
     k1: float,
     k2: float,
     k3: float,
@@ -129,6 +131,7 @@ def evsim_voltmeter_cuda(
     k6: float,
     seed: int,
     frame_index: int,
+    exact: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Call the DVS-Voltmeter stochastic event kernel for one frame step.
 
@@ -149,11 +152,20 @@ def evsim_voltmeter_cuda(
         Per-pixel previous intensity ``L0`` state ``(H, W)``; updated in place.
     delta_vd_res : torch.Tensor
         Per-pixel residual voltage state ``(H, W)``; updated in place.
+    time_counters : torch.Tensor
+        Reusable ``int32`` scratch for the time sort, at least
+        ``new_time - prev_time + 2`` long.
+    time_stage : torch.Tensor
+        Reusable ``int64`` scratch for the time sort, as long as the event buffers.
     k1..k6 : float
         DVS-Voltmeter model parameters (camera-specific calibration).
     seed, frame_index : int
         Philox RNG seed and per-frame counter offset (for reproducibility and
         fresh randomness across frames).
+    exact : bool
+        ``True`` (default): the exact sampler, which keeps the voltage itself in
+        ``delta_vd_res`` and solves the SDE exactly, independent of the frame
+        rate. ``False``: the reference's sampler (Algorithm 1).
 
     Returns
     -------
@@ -169,6 +181,8 @@ def evsim_voltmeter_cuda(
         event_y_buf,
         event_t_buf,
         event_p_buf,
+        time_counters,
+        time_stage,
         k1,
         k2,
         k3,
@@ -177,6 +191,7 @@ def evsim_voltmeter_cuda(
         k6,
         seed,
         frame_index,
+        exact,
     )
 
 

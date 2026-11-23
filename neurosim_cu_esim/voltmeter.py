@@ -59,6 +59,27 @@ class DVSVoltmeterSimulator:
         Ignored if ``k`` is given explicitly.
     k : list[float] | None
         Explicit ``[k1, k2, k3, k4, k5, k6]`` override.
+    sampler : str
+        How the voltage process is sampled between frames.
+
+        * ``"exact"`` (default): solves the model's SDE exactly. The voltage
+          itself is carried across frames; each step draws its exact Gaussian
+          increment and tests for a threshold crossing with the Brownian-bridge
+          probability, so ON and OFF crossings come from the same physics, and
+          the output does not depend on the frame rate. The signal drift is
+          integrated as ``k1 * ln((L1 + k2) / (L0 + k2))``, so a brightness step
+          gives the same events however many frames it is split across. It
+          draws its random numbers from counter-based Philox, one block per step
+          with no per-pixel state, and runs faster than the reference on the
+          benchmark's moving scene (~1.5% on an RTX 4090, ~7% on a 4070 Laptop).
+        * ``"reference"``: Algorithm 1 of the paper, matching the upstream
+          code's statistics; use it to compare against upstream. It picks a
+          polarity, draws one threshold's first-passage time, and when that lands
+          after the frame, moves the residual in a straight line toward the
+          threshold and redraws next frame. This throws the diffusion away, so
+          the noise shrinks as the frame rate grows (at 1 kHz the timing jitter
+          is 5-20x below the model's own), and crossings against the drift are
+          timed about 2x too early.
     leak_scale : float
         Multiplier on the leakage *drift* terms ``k4`` (thermal) and ``k5``
         (brightness-proportional parasitic photocurrent), which together cause
@@ -75,7 +96,12 @@ class DVSVoltmeterSimulator:
         phase spreads the background events uniformly in time (a realistic
         desynchronised sparkle), as a real sensor's pixels would be.  Strongly
         recommended for realistic stationary backgrounds; default ``False`` to
-        match the reference.
+        match the reference.  With ``sampler="exact"`` each pixel's voltage is
+        drawn from the process's own steady state for the first frame's
+        brightness, so the background is stationary from the first frame: a
+        uniform phase on ``[0, 1)`` when leakage dominates, spreading to a tent
+        on ``(-1, 1)`` as noise takes over. (A uniform phase with strong noise
+        would give tens of seconds of excess ON events at the start.)
     input_normalized : bool
         If ``True``, frames are assumed to be in ``[0, 1]`` and are multiplied
         by 255 internally (the ``k`` params are calibrated to the 0-255 scale).
@@ -97,6 +123,7 @@ class DVSVoltmeterSimulator:
     height: int
     camera_type: str = "DVS346"
     k: list[float] | None = None
+    sampler: str = "exact"
     leak_scale: float = 1.0
     randomize_phase: bool = False
     input_normalized: bool = False
@@ -111,6 +138,8 @@ class DVSVoltmeterSimulator:
     _event_y_buf: torch.Tensor = field(init=False, repr=False)
     _event_t_buf: torch.Tensor = field(init=False, repr=False)
     _event_p_buf: torch.Tensor = field(init=False, repr=False)
+    _time_counters: torch.Tensor = field(init=False, repr=False)
+    _time_stage: torch.Tensor = field(init=False, repr=False)
     _prev_time: int | None = field(default=None, init=False, repr=False)
     _frame_index: int = field(default=0, init=False, repr=False)
 
@@ -124,6 +153,10 @@ class DVSVoltmeterSimulator:
             self.k = list(CAMERA_PRESETS[self.camera_type])
         if len(self.k) != 6:
             raise ValueError(f"k must have 6 elements, got {len(self.k)}")
+        if self.sampler not in ("reference", "exact"):
+            raise ValueError(
+                f"Unknown sampler {self.sampler!r}; choose 'exact' or 'reference'"
+            )
         if self.max_events is None:
             self.max_events = self.width * self.height * 16
         self._init_buffers()
@@ -139,12 +172,16 @@ class DVSVoltmeterSimulator:
         self._event_y_buf = torch.empty(self.max_events, dtype=torch.uint16, device=dev)
         self._event_t_buf = torch.empty(self.max_events, dtype=torch.uint64, device=dev)
         self._event_p_buf = torch.empty(self.max_events, dtype=torch.uint8, device=dev)
+        self._time_counters = torch.empty(0, dtype=torch.int32, device=dev)
+        self._time_stage = torch.empty(self.max_events, dtype=torch.int64, device=dev)
 
     def init(self, first_image: torch.Tensor) -> None:
         """Initialise per-pixel state from the first frame (linear intensity)."""
         first_image = self._prepare_image(first_image)
         self._base_frame = first_image.clone().contiguous()
-        if self.randomize_phase:
+        if self.randomize_phase and self.sampler == "exact":
+            self._delta_vd_res = self._stationary_voltage(first_image).contiguous()
+        elif self.randomize_phase:
             # Random sub-threshold residual per pixel (threshold = 1) so pixels
             # start at different points in their leakage cycle -> no phase-locked
             # background flashing. Seeded for reproducibility.
@@ -157,6 +194,43 @@ class DVSVoltmeterSimulator:
             ).contiguous()
         else:
             self._delta_vd_res = torch.zeros_like(first_image).contiguous()
+
+    def _stationary_voltage(self, image: torch.Tensor) -> torch.Tensor:
+        """Draw each pixel's voltage from the steady state of the exact sampler's
+        process for a static pixel at this brightness.
+
+        The voltage drifts at ``mu``, diffuses at ``sigma`` and resets to 0 on
+        reaching +-1. With ``c = 2 mu / sigma^2 >= 0`` its steady-state density
+        is ``exp(c y) - exp(-c)`` on (-1, 0] and ``1 - exp(-c (1 - y))`` on
+        (0, 1) (mirrored for c < 0): uniform on [0, 1) as c grows, a tent on
+        (-1, 1) as c -> 0. Its peak, at 0, equals its area, so drawing y uniform
+        on (-1, 1) and keeping it with probability density / peak accepts half
+        the draws whatever c is.
+        """
+        k1, k2, k3, k4, k5, k6 = self.k  # type: ignore[misc]
+        L = image.double()
+        mu = (k4 + k5 * L) * self.leak_scale
+        sigma = k3 * torch.sqrt(L.clamp(min=0)) / (L + k2) + k6
+        c = torch.nan_to_num(2 * mu / sigma**2, nan=1e6)  # mu = sigma = 0: never moves
+        flip = c < 0
+        c = c.abs().clamp(1e-12, 1e6)
+        peak = -torch.expm1(-c)
+        gen = torch.Generator(device=image.device).manual_seed(int(self.seed))
+
+        def rand() -> torch.Tensor:
+            return torch.rand(c.shape, generator=gen, device=c.device, dtype=c.dtype)
+
+        v = torch.zeros_like(c)
+        todo = torch.ones_like(c, dtype=torch.bool)
+        while todo.any():
+            y = 2 * rand() - 1
+            density = torch.where(
+                y <= 0, torch.expm1(c * y) - torch.expm1(-c), -torch.expm1(-c * (1 - y))
+            )
+            keep = todo & (rand() * peak < density)
+            v = torch.where(keep, y, v)
+            todo &= ~keep
+        return torch.where(flip, -v, v).to(image.dtype)
 
     @property
     def is_initialised(self) -> bool:
@@ -182,12 +256,13 @@ class DVSVoltmeterSimulator:
         """
         if not self.is_initialised:
             self.init(image)
+        if self._prev_time is None:
             self._prev_time = int(timestamp_us)
             return None
 
         image = self._prepare_image(image)
         ts = int(timestamp_us)
-        prev = self._prev_time if self._prev_time is not None else ts
+        prev = self._prev_time
         if ts <= prev:
             raise ValueError(
                 f"timestamp_us ({ts}) must be > previous timestamp ({prev})"
@@ -199,6 +274,11 @@ class DVSVoltmeterSimulator:
         # Scale down the leakage drift terms to reduce background ON activity.
         k4 = k4 * self.leak_scale
         k5 = k5 * self.leak_scale
+        # the event count and one counter per microsecond of the interval
+        if self._time_counters.numel() < ts - prev + 2:
+            self._time_counters = torch.empty(
+                ts - prev + 2, dtype=torch.int32, device=self.device
+            )
 
         x, y, t, p = evsim_voltmeter_cuda(
             image,
@@ -210,6 +290,8 @@ class DVSVoltmeterSimulator:
             self._event_y_buf,
             self._event_t_buf,
             self._event_p_buf,
+            self._time_counters,
+            self._time_stage,
             float(k1),
             float(k2),
             float(k3),
@@ -218,6 +300,7 @@ class DVSVoltmeterSimulator:
             float(k6),
             int(self.seed),
             int(self._frame_index),
+            self.sampler == "exact",
         )
 
         self._prev_time = ts
