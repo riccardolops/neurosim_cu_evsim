@@ -102,8 +102,6 @@ class GracaDVSSimulator:
             self._positive('full_well_saturation_threshold', self.full_well_saturation_threshold)
             if self.full_well_saturation_threshold <= self.dark_current:
                 raise ValueError('current ceiling must exceed dark_current')
-        if self.stochastic_events:
-            raise NotImplementedError('stochastic_events used an unvalidated FPT heuristic. Use False and time-resolved add_noise with timestep convergence checks.')
         if self.max_events is None:
             self.max_events = self.width * self.height * 16
         if isinstance(self.max_events, bool) or not isinstance(self.max_events, numbers.Integral) or not 1 <= self.max_events < 2**31:
@@ -200,7 +198,7 @@ class GracaDVSSimulator:
                 float(self.Ipr), float(self.Isf), float(self.kappa_fb), float(self.kappa_sf),
                 float(self.VA), float(self.UT), float(ceiling), float(self.dark_current),
                 float(self.thr_on), float(self.thr_off), float(self.refractory_us),
-                int(bool(self.add_noise)), 0, int(self.seed), int(self._frame_index),
+                int(bool(self.add_noise)), int(bool(self.stochastic_events)), int(self.seed), int(self._frame_index),
                 int(bool(self.init_steady_state)), float(self.dt_us))
         except Exception:
             self.reset()

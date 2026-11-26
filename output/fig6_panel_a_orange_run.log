@@ -1,0 +1,65 @@
+==============================================================================
+Fig. 6A orange curve: noise event rate vs threshold (ground truth)
+==============================================================================
+ipd            = 1.000e-11 A (10 pA)
+tau            = 292.1532 us   (fc = 1/2pi/tau)
+fc             = 544.7654 Hz
+sigma_stat     = 0.2661 mV
+dt             = 1e-05/fc = 0.018357 us (5.448e+07 substeps/s)
+pre-roll       = 10*tau = 2921.5 us
+loop_gain_frac = 0.9661  (a = 28.4884)
+thr scale      = kappa_sf*UT/kappa_fb*lgf = 24.9251 mV per contrast unit
+max_events     = 100000 per block, chunk = 1000000 substeps = 18.357 ms
+
+  N=3.00 sigma: ct=0.03203  thr_on=0.798 mV  max_dur=6 s (60 blocks of 0.1 s)
+  N=3.25 sigma: ct=0.03470  thr_on=0.865 mV  max_dur=5 s (51 blocks of 0.1 s)
+  N=3.50 sigma: ct=0.03737  thr_on=0.931 mV  max_dur=4 s (44 blocks of 0.1 s)
+  N=3.75 sigma: ct=0.04003  thr_on=0.998 mV  max_dur=4 s (37 blocks of 0.1 s)
+  N=4.00 sigma: ct=0.04270  thr_on=1.064 mV  max_dur=3 s (32 blocks of 0.1 s)
+  N=4.25 sigma: ct=0.04537  thr_on=1.131 mV  max_dur=3 s (27 blocks of 0.1 s)
+  N=4.50 sigma: ct=0.04804  thr_on=1.197 mV  max_dur=2 s (23 blocks of 0.1 s)
+  N=4.75 sigma: ct=0.05071  thr_on=1.264 mV  max_dur=2 s (19 blocks of 0.1 s)
+  N=5.00 sigma: ct=0.05338  thr_on=1.330 mV  max_dur=2 s (17 blocks of 0.1 s)
+  N=5.25 sigma: ct=0.05605  thr_on=1.397 mV  max_dur=1 s (14 blocks of 0.1 s)
+  N=5.50 sigma: ct=0.05872  thr_on=1.464 mV  max_dur=1 s (12 blocks of 0.1 s)
+  N=5.75 sigma: ct=0.06139  thr_on=1.530 mV  max_dur=1 s (10 blocks of 0.1 s)
+  N=6.00 sigma: ct=0.06405  thr_on=1.597 mV  max_dur=1 s (10 blocks of 0.1 s)
+  N=6.25 sigma: ct=0.06672  thr_on=1.663 mV  max_dur=1 s (10 blocks of 0.1 s)
+  N=6.50 sigma: ct=0.06939  thr_on=1.730 mV  max_dur=1 s (10 blocks of 0.1 s)
+
+Worst-case total simulated time: 37 s (2.020e+09 substeps)
+
+Benchmark: 100 ms simulated at 3.00 sigma ...
+  0 events in 0.1 s simulated, wall 30.1 s -> 181055 substeps/s/pixel
+  Estimated worst-case wall time for full sweep: 3.10 h
+
+[1/15] N = 3.00 sigma (ct = 0.03203, max 6 s simulated)
+    [3.00 sigma] block 1: 0 events in 0.1 s (rate ~ 0 Hz)
+    [3.00 sigma] block 2: 0 events in 0.2 s (rate ~ 0 Hz)
+    [3.00 sigma] block 3: 0 events in 0.3 s (rate ~ 0 Hz)
+    [3.00 sigma] block 4: 0 events in 0.4 s (rate ~ 0 Hz)
+    [3.00 sigma] block 5: 0 events in 0.6 s (rate ~ 0 Hz)
+    [3.00 sigma] block 6: 0 events in 0.7 s (rate ~ 0 Hz)
+    [3.00 sigma] block 7: 0 events in 0.8 s (rate ~ 0 Hz)
+    [3.00 sigma] block 8: 0 events in 0.9 s (rate ~ 0 Hz)
+    [3.00 sigma] block 9: 0 events in 1.0 s (rate ~ 0 Hz)
+    [3.00 sigma] block 10: 0 events in 1.1 s (rate ~ 0 Hz)
+    [3.00 sigma] block 11: 0 events in 1.2 s (rate ~ 0 Hz)
+    [3.00 sigma] block 12: 0 events in 1.3 s (rate ~ 0 Hz)
+    [3.00 sigma] block 13: 0 events in 1.4 s (rate ~ 0 Hz)
+    [3.00 sigma] block 14: 0 events in 1.5 s (rate ~ 0 Hz)
+    [3.00 sigma] block 15: 0 events in 1.7 s (rate ~ 0 Hz)
+    [3.00 sigma] block 16: 0 events in 1.8 s (rate ~ 0 Hz)
+    [3.00 sigma] block 17: 0 events in 1.9 s (rate ~ 0 Hz)
+    [3.00 sigma] block 18: 0 events in 2.0 s (rate ~ 0 Hz)
+    [3.00 sigma] block 19: 0 events in 2.1 s (rate ~ 0 Hz)
+    [3.00 sigma] block 20: 0 events in 2.2 s (rate ~ 0 Hz)
+    [3.00 sigma] block 21: 0 events in 2.3 s (rate ~ 0 Hz)
+    [3.00 sigma] block 22: 0 events in 2.4 s (rate ~ 0 Hz)
+    [3.00 sigma] block 23: 0 events in 2.5 s (rate ~ 0 Hz)
+    [3.00 sigma] block 24: 0 events in 2.6 s (rate ~ 0 Hz)
+    [3.00 sigma] block 25: 0 events in 2.8 s (rate ~ 0 Hz)
+    [3.00 sigma] block 26: 0 events in 2.9 s (rate ~ 0 Hz)
+    [3.00 sigma] block 27: 0 events in 3.0 s (rate ~ 0 Hz)
+    [3.00 sigma] block 28: 0 events in 3.1 s (rate ~ 0 Hz)
+    [3.00 sigma] block 29: 0 events in 3.2 s (rate ~ 0 Hz)

@@ -25,7 +25,7 @@ enum GracaState {
     S_ZMX1, S_ZMX2, S_ZMY1, S_ZMY2, // reserved,reserved, PD noise Vpr,Vpd
     S_ZOX1, S_ZOX2, S_ZOY1, S_ZOY2, // reserved,reserved, PR noise Vpr,Vpd
     S_ZSX1, S_ZSY1, // reserved, SF noise voltage
-    S_VSFN, S_VPRSFN, S_MSI, // reserved (unvalidated FPT mode disabled)
+    S_VSFN, S_VPRSFN, S_MSI, // OU noise state (V), reserved, reserved
     S_IPD_BASE,     // total current used as log reference (A)
     GRACA_NSTATE
 };
@@ -41,7 +41,7 @@ __global__ void evsim_graca_kernel(
     torch::PackedTensorAccessor32<uint8_t, 1, torch::RestrictPtrTraits> event_p,
     int32_t* event_count, const graca::Circuit circuit, const double dark_current,
     const double thr_on, const double thr_off, const double refractory_us,
-    const bool add_noise, const unsigned long long seed,
+    const bool add_noise, const bool stochastic_events, const unsigned long long seed,
     const unsigned long long frame_index, const int n_steps,
     const int max_events, const int height, const int width) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -64,11 +64,14 @@ __global__ void evsim_graca_kernel(
     double pd_vpr = state[S_ZMY1][y][x], pd_vpd = state[S_ZMY2][y][x];
     double pr_vpr = state[S_ZOY1][y][x], pr_vpd = state[S_ZOY2][y][x];
     double sf_noise = state[S_ZSY1][y][x];
+    double ou_state = state[S_VSFN][y][x];
 
     curandStatePhilox4_32_10_t rng;
-    if (add_noise) {
+    if (add_noise || stochastic_events) {
         // Each frame/pixel owns a distinct Philox subsequence; no fixed draw
         // budget can overlap when the frame interval requires more substeps.
+        // The OU/FPT path draws from rng every substep, so it must be
+        // initialized even when add_noise is false.
         const unsigned long long pixel = static_cast<unsigned long long>(y) * width + x;
         const unsigned long long sequence = frame_index *
             (static_cast<unsigned long long>(width) * height) + pixel;
@@ -85,37 +88,122 @@ __global__ void evsim_graca_kernel(
         graca::signal_step(circuit, op, dt, target_old, target_new, vpd, vpr);
         target_old = target_new;
 
-        if (add_noise) {
-            // One-sided PSD = 4*q*I: continuous SDE charge variance = 2*q*I*dt.
-            const double pd_charge = sqrt(2.0 * graca::electron_charge * ipd * dt)
-                                   * curand_normal_double(&rng);
-            const double pr_charge = sqrt(2.0 * graca::electron_charge * circuit.ipr * dt)
-                                   * curand_normal_double(&rng);
-            graca::node_step(circuit, op, dt, -pd_charge, 0.0, pd_vpd, pd_vpr);
-            graca::node_step(circuit, op, dt, 0.0, pr_charge, pr_vpd, pr_vpr);
-        }
-        const double total_vpr = vpr + pd_vpr + pr_vpr;
-        vsfc = graca::sf_step(circuit, dt, vpr_prev, total_vpr, vsfc);
-        vpr_prev = total_vpr;
-        if (add_noise) {
-            const double sf_charge = sqrt(2.0 * graca::electron_charge * circuit.isf * dt)
-                                   * curand_normal_double(&rng);
-            sf_noise = graca::sf_step(circuit, dt, 0.0, 0.0, sf_noise, sf_charge);
-        }
-        vsf = vsfc + sf_noise;
-        const int polarity = graca::detect_step(vsf, step_us, thr_on, thr_off,
-                                                refractory_us, vref, tse);
-        if (polarity >= 0) {
-            const int index = atomicAdd(event_count, 1);
-            if (index < max_events) {
-                event_x[index] = static_cast<uint16_t>(x);
-                event_y[index] = static_cast<uint16_t>(y);
-                // Endpoint sampling: timing error is bounded by a substep for
-                // a resolved crossing. Keep uint64 absolute time arithmetic.
-                const uint64_t offset = step == n_steps ? new_time - prev_time :
-                    static_cast<uint64_t>(llround(step * step_us));
-                event_t[index] = prev_time + offset;
-                event_p[index] = static_cast<uint8_t>(polarity);
+        if (stochastic_events) {
+            // OU/FPT path: single OU process for Vsf noise + FPT test.
+            // Replaces the 3 shot-noise sources (PD, PR, SF) with one OU
+            // process whose stationary variance matches the total shot-noise
+            // PSD at Vsf. See graca.md §2 and the paper §V.
+            const graca::OUParams params = graca::derive_ou_params(circuit, ipd);
+            const double x_prev = ou_state;
+            const double z = curand_normal_double(&rng);
+            const double x_curr = graca::ou_step(x_prev, params, dt, z);
+            const double total_vpr = vpr;  // no shot noise on PR
+            vsfc = graca::sf_step(circuit, dt, vpr_prev, total_vpr, vsfc);
+            vpr_prev = total_vpr;
+            vsf = vsfc + x_curr;
+
+            // Refractory: hold reference at current noisy voltage.
+            if (tse < refractory_us) {
+                tse += step_us;
+                vref = vsf;
+                ou_state = x_curr;
+                continue;
+            }
+            tse += step_us;
+
+            // Time-varying barriers (assumed constant over the substep).
+            const double b_on = (vref + thr_on) - vsfc;
+            const double b_off = (vref - thr_off) - vsfc;
+
+            int polarity = -1;
+            double t_cross = 0.0;
+            if (x_curr >= b_on) {
+                // Visible ON crossing at the endpoint.
+                polarity = 1;
+                t_cross = dt;
+            } else if (x_curr <= b_off) {
+                // Visible OFF crossing at the endpoint.
+                polarity = 0;
+                t_cross = dt;
+            } else {
+                // Both endpoints within barriers: check for hidden crossings.
+                const double ph_on = graca::giraudo_hidden_crossing_prob(
+                    x_prev, x_curr, b_on, dt, params);
+                const double ph_off = graca::giraudo_hidden_crossing_prob_lower(
+                    x_prev, x_curr, b_off, dt, params);
+                const double u_on = curand_uniform_double(&rng);
+                const double u_off = curand_uniform_double(&rng);
+                const bool on_cross = u_on < ph_on;
+                const bool off_cross = u_off < ph_off;
+                if (on_cross && off_cross) {
+                    // Both detected; pick the earlier crossing time.
+                    const double t_on = graca::sample_fpt_time(
+                        x_prev, b_on, dt, params, curand_uniform_double(&rng));
+                    const double t_off = graca::sample_fpt_time_lower(
+                        x_prev, b_off, dt, params, curand_uniform_double(&rng));
+                    if (t_on <= t_off) { polarity = 1; t_cross = t_on; }
+                    else { polarity = 0; t_cross = t_off; }
+                } else if (on_cross) {
+                    polarity = 1;
+                    t_cross = graca::sample_fpt_time(
+                        x_prev, b_on, dt, params, curand_uniform_double(&rng));
+                } else if (off_cross) {
+                    polarity = 0;
+                    t_cross = graca::sample_fpt_time_lower(
+                        x_prev, b_off, dt, params, curand_uniform_double(&rng));
+                }
+            }
+
+            if (polarity >= 0) {
+                const int index = atomicAdd(event_count, 1);
+                if (index < max_events) {
+                    event_x[index] = static_cast<uint16_t>(x);
+                    event_y[index] = static_cast<uint16_t>(y);
+                    // Crossing time within the substep [step-1, step].
+                    const double substep_start_us = (step - 1) * step_us;
+                    const double t_cross_us = t_cross * 1e6;
+                    event_t[index] = prev_time +
+                        static_cast<uint64_t>(llround(substep_start_us + t_cross_us));
+                    event_p[index] = static_cast<uint8_t>(polarity);
+                }
+                vref = vsf;
+                tse = 0.0;
+            }
+            ou_state = x_curr;
+        } else {
+            // Shot-noise path (time-resolved).
+            if (add_noise) {
+                // One-sided PSD = 4*q*I: continuous SDE charge variance = 2*q*I*dt.
+                const double pd_charge = sqrt(2.0 * graca::electron_charge * ipd * dt)
+                                       * curand_normal_double(&rng);
+                const double pr_charge = sqrt(2.0 * graca::electron_charge * circuit.ipr * dt)
+                                       * curand_normal_double(&rng);
+                graca::node_step(circuit, op, dt, -pd_charge, 0.0, pd_vpd, pd_vpr);
+                graca::node_step(circuit, op, dt, 0.0, pr_charge, pr_vpd, pr_vpr);
+            }
+            const double total_vpr = vpr + pd_vpr + pr_vpr;
+            vsfc = graca::sf_step(circuit, dt, vpr_prev, total_vpr, vsfc);
+            vpr_prev = total_vpr;
+            if (add_noise) {
+                const double sf_charge = sqrt(2.0 * graca::electron_charge * circuit.isf * dt)
+                                       * curand_normal_double(&rng);
+                sf_noise = graca::sf_step(circuit, dt, 0.0, 0.0, sf_noise, sf_charge);
+            }
+            vsf = vsfc + sf_noise;
+            const int polarity = graca::detect_step(vsf, step_us, thr_on, thr_off,
+                                                    refractory_us, vref, tse);
+            if (polarity >= 0) {
+                const int index = atomicAdd(event_count, 1);
+                if (index < max_events) {
+                    event_x[index] = static_cast<uint16_t>(x);
+                    event_y[index] = static_cast<uint16_t>(y);
+                    // Endpoint sampling: timing error is bounded by a substep for
+                    // a resolved crossing. Keep uint64 absolute time arithmetic.
+                    const uint64_t offset = step == n_steps ? new_time - prev_time :
+                        static_cast<uint64_t>(llround(step * step_us));
+                    event_t[index] = prev_time + offset;
+                    event_p[index] = static_cast<uint8_t>(polarity);
+                }
             }
         }
     }
@@ -130,6 +218,7 @@ __global__ void evsim_graca_kernel(
     state[S_ZMY1][y][x] = pd_vpr; state[S_ZMY2][y][x] = pd_vpd;
     state[S_ZOY1][y][x] = pr_vpr; state[S_ZOY2][y][x] = pr_vpd;
     state[S_ZSY1][y][x] = sf_noise;
+    state[S_VSFN][y][x] = ou_state;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -157,7 +246,6 @@ evsim_graca(
                 state.size(1) == new_image.size(0) && state.size(2) == new_image.size(1),
                 "state must be (23, H, W) matching the image");
     TORCH_CHECK(new_time > prev_time, "new_time must be > prev_time");
-    TORCH_CHECK(!stochastic_events, "stochastic_events is disabled: OU bridge is not calibrated or validated");
     for (const double value : {Cpd, Cpr, Csf, Ipr, Isf, kappa_fb, kappa_sf,
                               VA, UT, dark_current, thr_on, thr_off, dt_us}) {
         TORCH_CHECK(std::isfinite(value) && value > 0, "circuit, current, threshold and timestep parameters must be finite and positive");
@@ -215,8 +303,8 @@ evsim_graca(
             event_t_buf.packed_accessor32<uint64_t, 1, torch::RestrictPtrTraits>(),
             event_p_buf.packed_accessor32<uint8_t, 1, torch::RestrictPtrTraits>(),
             event_count.data_ptr<int32_t>(), circuit, dark_current, thr_on, thr_off,
-            refractory_us, static_cast<bool>(add_noise), seed, frame_index,
-            n_steps, max_events, height, width);
+            refractory_us, static_cast<bool>(add_noise), static_cast<bool>(stochastic_events),
+            seed, frame_index, n_steps, max_events, height, width);
     }));
     const auto cuda_error = cudaGetLastError();
     TORCH_CHECK(cuda_error == cudaSuccess, "CUDA kernel launch failed: ", cudaGetErrorString(cuda_error));
