@@ -101,6 +101,7 @@ evsim_graca(
     double thr_on, double thr_off, double refractory_us,
     int64_t add_noise,
     int64_t stochastic_events,
+    int64_t ou_noise,
     uint64_t seed,
     uint64_t frame_index,
     int64_t init_steady_state,

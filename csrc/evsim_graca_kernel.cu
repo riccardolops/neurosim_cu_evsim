@@ -41,7 +41,8 @@ __global__ void evsim_graca_kernel(
     torch::PackedTensorAccessor32<uint8_t, 1, torch::RestrictPtrTraits> event_p,
     int32_t* event_count, const graca::Circuit circuit, const double dark_current,
     const double thr_on, const double thr_off, const double refractory_us,
-    const bool add_noise, const bool stochastic_events, const unsigned long long seed,
+    const bool add_noise, const bool stochastic_events, const bool ou_noise,
+    const unsigned long long seed,
     const unsigned long long frame_index, const int n_steps,
     const int max_events, const int height, const int width) {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
@@ -57,6 +58,11 @@ __global__ void evsim_graca_kernel(
                          * graca::operating_point(circuit, next_current).loop_gain;
     double target_old = state[S_UPR1][y][x];
     const double previous_current = base * exp(target_old / log_gain);
+    const bool constant_current = previous_current == next_current;
+    const graca::OUParams frame_ou_params =
+        (stochastic_events || ou_noise) && constant_current
+            ? graca::derive_ou_params(circuit, next_current)
+            : graca::OUParams{0.0, 0.0, 0.0};
     double vpr = state[S_YPR1][y][x], vpd = state[S_YPR2][y][x];
     double vpr_prev = state[S_VPRSF][y][x], vsfc = state[S_VSFC][y][x];
     double vsf = state[S_VSF][y][x], vref = state[S_VREF][y][x];
@@ -67,7 +73,7 @@ __global__ void evsim_graca_kernel(
     double ou_state = state[S_VSFN][y][x];
 
     curandStatePhilox4_32_10_t rng;
-    if (add_noise || stochastic_events) {
+    if (add_noise || stochastic_events || ou_noise) {
         // Each frame/pixel owns a distinct Philox subsequence; no fixed draw
         // budget can overlap when the frame interval requires more substeps.
         // The OU/FPT path draws from rng every substep, so it must be
@@ -88,12 +94,13 @@ __global__ void evsim_graca_kernel(
         graca::signal_step(circuit, op, dt, target_old, target_new, vpd, vpr);
         target_old = target_new;
 
-        if (stochastic_events) {
-            // OU/FPT path: single OU process for Vsf noise + FPT test.
+        if (stochastic_events || ou_noise) {
+            // OU path; stochastic_events adds between-step FPT detection.
             // Replaces the 3 shot-noise sources (PD, PR, SF) with one OU
             // process whose stationary variance matches the total shot-noise
             // PSD at Vsf. See graca.md §2 and the paper §V.
-            const graca::OUParams params = graca::derive_ou_params(circuit, ipd);
+            const graca::OUParams params = constant_current
+                ? frame_ou_params : graca::derive_ou_params(circuit, ipd);
             const double x_prev = ou_state;
             const double z = curand_normal_double(&rng);
             const double x_curr = graca::ou_step(x_prev, params, dt, z);
@@ -102,41 +109,32 @@ __global__ void evsim_graca_kernel(
             vpr_prev = total_vpr;
             vsf = vsfc + x_curr;
 
-            // Refractory: hold reference at current noisy voltage.
-            if (tse < refractory_us) {
-                tse += step_us;
-                vref = vsf;
-                ou_state = x_curr;
-                continue;
-            }
-            tse += step_us;
-
-            // Time-varying barriers (assumed constant over the substep).
-            const double b_on = (vref + thr_on) - vsfc;
-            const double b_off = (vref - thr_off) - vsfc;
-
             int polarity = -1;
             double t_cross = 0.0;
-            if (x_curr >= b_on) {
-                // Visible ON crossing at the endpoint.
-                polarity = 1;
-                t_cross = dt;
-            } else if (x_curr <= b_off) {
-                // Visible OFF crossing at the endpoint.
-                polarity = 0;
-                t_cross = dt;
-            } else {
-                // Both endpoints within barriers: check for hidden crossings.
-                const double ph_on = graca::giraudo_hidden_crossing_prob(
+            if (stochastic_events) {
+                // Refractory: hold reference at current noisy voltage.
+                if (tse < refractory_us) {
+                    tse += step_us;
+                    vref = vsf;
+                    ou_state = x_curr;
+                    continue;
+                }
+                tse += step_us;
+
+                // Time-varying barriers (assumed constant over the substep).
+                const double b_on = (vref + thr_on) - vsfc;
+                const double b_off = (vref - thr_off) - vsfc;
+
+                const double ph_on = graca::ou_bridge_crossing_prob(
                     x_prev, x_curr, b_on, dt, params);
-                const double ph_off = graca::giraudo_hidden_crossing_prob_lower(
+                const double ph_off = graca::ou_bridge_crossing_prob_lower(
                     x_prev, x_curr, b_off, dt, params);
                 const double u_on = curand_uniform_double(&rng);
                 const double u_off = curand_uniform_double(&rng);
-                const bool on_cross = u_on < ph_on;
-                const bool off_cross = u_off < ph_off;
+                const bool on_cross = ph_on >= 1.0 || u_on < ph_on;
+                const bool off_cross = ph_off >= 1.0 || u_off < ph_off;
+
                 if (on_cross && off_cross) {
-                    // Both detected; pick the earlier crossing time.
                     const double t_on = graca::sample_fpt_time(
                         x_prev, b_on, dt, params, curand_uniform_double(&rng));
                     const double t_off = graca::sample_fpt_time_lower(
@@ -152,22 +150,40 @@ __global__ void evsim_graca_kernel(
                     t_cross = graca::sample_fpt_time_lower(
                         x_prev, b_off, dt, params, curand_uniform_double(&rng));
                 }
-            }
 
-            if (polarity >= 0) {
-                const int index = atomicAdd(event_count, 1);
-                if (index < max_events) {
-                    event_x[index] = static_cast<uint16_t>(x);
-                    event_y[index] = static_cast<uint16_t>(y);
-                    // Crossing time within the substep [step-1, step].
-                    const double substep_start_us = (step - 1) * step_us;
-                    const double t_cross_us = t_cross * 1e6;
-                    event_t[index] = prev_time +
-                        static_cast<uint64_t>(llround(substep_start_us + t_cross_us));
-                    event_p[index] = static_cast<uint8_t>(polarity);
+                if (polarity >= 0) {
+                    const int index = atomicAdd(event_count, 1);
+                    if (index < max_events) {
+                        event_x[index] = static_cast<uint16_t>(x);
+                        event_y[index] = static_cast<uint16_t>(y);
+                        const double substep_start_us = (step - 1) * step_us;
+                        const double t_cross_us = t_cross * 1e6;
+                        event_t[index] = prev_time +
+                            static_cast<uint64_t>(llround(substep_start_us + t_cross_us));
+                        event_p[index] = static_cast<uint8_t>(polarity);
+                    }
+                    const double elapsed_after_crossing_us = (dt - t_cross) * 1e6;
+                    if (elapsed_after_crossing_us < refractory_us) {
+                        vref = vsf;
+                    } else {
+                        vref += polarity == 1 ? thr_on : -thr_off;
+                    }
+                    tse = elapsed_after_crossing_us;
                 }
-                vref = vsf;
-                tse = 0.0;
+            } else {
+                polarity = graca::detect_step(vsf, step_us, thr_on, thr_off,
+                                               refractory_us, vref, tse);
+                if (polarity >= 0) {
+                    const int index = atomicAdd(event_count, 1);
+                    if (index < max_events) {
+                        event_x[index] = static_cast<uint16_t>(x);
+                        event_y[index] = static_cast<uint16_t>(y);
+                        const uint64_t offset = step == n_steps ? new_time - prev_time :
+                            static_cast<uint64_t>(llround(step * step_us));
+                        event_t[index] = prev_time + offset;
+                        event_p[index] = static_cast<uint8_t>(polarity);
+                    }
+                }
             }
             ou_state = x_curr;
         } else {
@@ -232,6 +248,7 @@ evsim_graca(
     const double full_well_saturation_threshold, const double dark_current,
     const double thr_on, const double thr_off, const double refractory_us,
     const int64_t add_noise, const int64_t stochastic_events,
+    const int64_t ou_noise,
     const uint64_t seed, const uint64_t frame_index, const int64_t init_steady_state,
     const double dt_us) {
     CHECK_CUDA_CONTIGUOUS_FLOAT(new_image);
@@ -304,7 +321,8 @@ evsim_graca(
             event_p_buf.packed_accessor32<uint8_t, 1, torch::RestrictPtrTraits>(),
             event_count.data_ptr<int32_t>(), circuit, dark_current, thr_on, thr_off,
             refractory_us, static_cast<bool>(add_noise), static_cast<bool>(stochastic_events),
-            seed, frame_index, n_steps, max_events, height, width);
+            static_cast<bool>(ou_noise), seed, frame_index, n_steps, max_events,
+            height, width);
     }));
     const auto cuda_error = cudaGetLastError();
     TORCH_CHECK(cuda_error == cudaSuccess, "CUDA kernel launch failed: ", cudaGetErrorString(cuda_error));

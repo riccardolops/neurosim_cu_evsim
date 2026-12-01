@@ -79,6 +79,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("thr_on"), py::arg("thr_off"), py::arg("refractory_us"),
         py::arg("add_noise"),
         py::arg("stochastic_events"),
+        py::arg("ou_noise"),
         py::arg("seed"),
         py::arg("frame_index"),
         py::arg("init_steady_state"),

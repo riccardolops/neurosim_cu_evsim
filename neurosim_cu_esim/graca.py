@@ -38,9 +38,11 @@ class GracaDVSSimulator:
     on total current (A). Exceeding it raises: it is NOT an integrating-pixel
     full-well or a modeled saturation law. None performs no clipping.
 
-    dark_current must be positive. add_noise enables time-resolved shot
-    noise; timestep/noise-rate convergence and real-device calibration remain
-    required. The previous unvalidated FPT shortcut is explicitly unavailable.
+    dark_current must be positive. With ou_noise=True, use the circuit-fitted
+    Ornstein-Uhlenbeck process but detect only sampled endpoint crossings;
+    stochastic_events=True additionally predicts between-step crossings.
+    Otherwise add_noise enables time-resolved circuit shot noise.
+    Timestep/noise-rate convergence and real-device calibration remain required.
     init_steady_state initializes the deterministic mean only: noise states
     start at zero. Pre-roll an actual laser-off/background sequence until noise
     statistics settle before measuring steady-state background event rates.
@@ -66,6 +68,7 @@ class GracaDVSSimulator:
     dt_us: float = 10.0
     add_noise: bool = False
     stochastic_events: bool = False
+    ou_noise: bool = False
     use_first_frame_as_base: bool = True
     init_steady_state: bool = True
     max_events: int | None = None
@@ -198,7 +201,8 @@ class GracaDVSSimulator:
                 float(self.Ipr), float(self.Isf), float(self.kappa_fb), float(self.kappa_sf),
                 float(self.VA), float(self.UT), float(ceiling), float(self.dark_current),
                 float(self.thr_on), float(self.thr_off), float(self.refractory_us),
-                int(bool(self.add_noise)), int(bool(self.stochastic_events)), int(self.seed), int(self._frame_index),
+                int(bool(self.add_noise)), int(bool(self.stochastic_events)),
+                int(bool(self.ou_noise)), int(self.seed), int(self._frame_index),
                 int(bool(self.init_steady_state)), float(self.dt_us))
         except Exception:
             self.reset()

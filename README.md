@@ -192,7 +192,20 @@ Samples define a **linear current trajectory between timestamps**. Internal subs
 
 `contrast_threshold` / `contrast_threshold_off` represent log changes of **optical plus dark** current. The voltage threshold includes finite photoreceptor loop gain and source-follower gain. With default circuit parameters and contrast .2, it is approximately 4.985 mV at Vsf.
 
-`add_noise=True` enables resolved photodiode, photoreceptor and source-follower noise with the paper's one-sided 4qI PSD convention. `stochastic_events=True` now raises explicitly: the former shortcut did not implement the paper's validated OU first-passage process or crossing times. No stochastic acceleration claim is made.
+`add_noise=True` enables resolved photodiode, photoreceptor and source-follower
+noise with the paper's one-sided 4qI PSD convention. `stochastic_events=True`
+advances a runtime OU noise process, runs independent ON/OFF Bernoulli trials
+at each substep using a tied-down Wiener-bridge crossing approximation, and
+samples crossing times by inverting a local-drift first-passage CDF. The bridge
+and local-drift approximations are not an exact finite-step OU barrier solution.
+This is a separate path; compare it with resolved noise and do not treat
+agreement as real-device calibration.
+
+To compare background-noise event rates with Fig. 6, run `python scripts/graca_background_sweep.py`. It simulates pixels at constant photocurrent (`--pixels N`, default 1) with separate Philox random subsequences, sweeps threshold in units of stationary Vsf-noise standard deviation and sweeps `dt_us` with stochastic event optimization off/on. `--noise-process ou` uses OU noise for both optimized and endpoint-only detection, matching the paper's process; the default `circuit` instead resolves the three physical shot-noise sources and is not the same benchmark process. Both paths keep `add_noise=True`; use `--stochastic-modes off` or `on` to select a detection path. Each configured frame interval is checked to be an exact integer multiple of every swept timestep, including the kernel's binary64 `ceil` calculation; incompatible values are rejected. The CSV includes aggregate counts, noise model and rates normalized per pixel and relative to the modeled cutoff frequency. Increase `--pixels`, `--measure-frames` and/or `--repeats` for better statistics at high thresholds. Noise states start at zero, so include a stochastic warm-up before measurement.
+
+Plot the generated CSV with `python scripts/plot_graca_background_sweep.py`; pass `--csv path/to/results.csv` and `--out path/to/plot.png` to select other paths. Pass `--reference-csv output/fig6_panel_a_extracted.csv` to overlay extracted Fig. 6A values, and `--single-axes` to show all timestep/mode series in one graph. Repeated trials with the same threshold, timestep and stochastic setting are pooled; zero-event measurements are shown as hollow markers at the plot floor.
+
+To inspect circuit traces for a threshold, run `python scripts/graca_trace_signals.py`. It plots total `Vsf`, total `Vpr` (signal plus PD/PR shot noise), and detector `Vdiff = Vsf - Vref` against the ON/OFF thresholds. The trace is a fresh diagnostic realization; its short sampling frames use different RNG subsequences from the original long-frame sweep.
 
 `init_steady_state` initializes the deterministic mean, not stationary random
 noise. Supply a laser-off background pre-roll and check noise stationarity before

@@ -59,6 +59,37 @@ def test_seeded_noise_repeats_analog_state():
     assert states[0][4].std()>0
 
 
+def test_stochastic_fpt_samples_crossing_times_inside_substeps():
+    s = GracaDVSSimulator(
+        width=1, height=1, max_events=10000, device='cuda',
+        contrast_threshold=0.05, contrast_threshold_off=0.05,
+        refractory_us=0, stochastic_events=True, add_noise=False,
+        seed=7, dt_us=100,
+    )
+    image = torch.full((1, 1), 1e-13, device='cuda', dtype=torch.float64)
+    s(image, 0)
+    events = s(image, 100000)
+    assert events is not None
+    times = events.t.to(torch.int64)
+    assert torch.all((times > 0) & (times <= 100000))
+    assert torch.any(times % 100 != 0)
+
+
+def test_ou_noise_can_use_endpoint_only_event_detection():
+    s = GracaDVSSimulator(
+        width=1, height=1, max_events=10000, device='cuda',
+        contrast_threshold=0.05, contrast_threshold_off=0.05,
+        refractory_us=0, stochastic_events=False, ou_noise=True,
+        add_noise=True, seed=7, dt_us=100,
+    )
+    image = torch.full((1, 1), 1e-13, device='cuda', dtype=torch.float64)
+    s(image, 0)
+    events = s(image, 100000)
+    assert events is not None
+    assert torch.all((events.t.to(torch.int64) > 0) & (events.t.to(torch.int64) <= 100000))
+    assert torch.count_nonzero(s.state[19]) > 0
+
+
 def test_nondefault_cuda_stream_and_odd_dimensions():
     s=GracaDVSSimulator(width=33,height=9,max_events=10000)
     stream=torch.cuda.Stream()
