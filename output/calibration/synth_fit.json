@@ -1,0 +1,125 @@
+{
+  "free_parameters": {
+    "Cpd": {
+      "initial": 7.154e-14,
+      "fitted": 9.532634028537144e-14
+    },
+    "Cfb": {
+      "initial": 8.7e-16,
+      "fitted": 6.966996782922935e-16
+    },
+    "Cpr": {
+      "initial": 2.372e-14,
+      "fitted": 8.512961873692905e-15
+    },
+    "Csf": {
+      "initial": 5.81e-13,
+      "fitted": 7.686227555131876e-13
+    },
+    "Ipr": {
+      "initial": 3e-09,
+      "fitted": 1.769724996448289e-09
+    },
+    "Isf": {
+      "initial": 1e-11,
+      "fitted": 8.66522299849965e-12
+    }
+  },
+  "fixed_parameters": {
+    "kappa_fb": 0.7,
+    "kappa_sf": 0.7,
+    "VA": 3.0,
+    "UT": 0.0258,
+    "dark_current": 1e-15,
+    "refractory_us": 100.0
+  },
+  "cost": 4.026070203669879,
+  "calib_rms_log10": 1.0725230871534226,
+  "calib_rows": [
+    {
+      "label": "E_sweep_2.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-13,
+      "theta_on": 0.05487656442999837,
+      "freq_hz": 0.0,
+      "measured_hz": 17.0833,
+      "predicted_hz": 21.25,
+      "residual_sigma": 1.0585963299842107
+    },
+    {
+      "label": "E_sweep_2.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-12,
+      "theta_on": 0.022971775881871628,
+      "freq_hz": 0.0,
+      "measured_hz": 58.3333,
+      "predicted_hz": 56.66666666666667,
+      "residual_sigma": -0.21549172092893168
+    },
+    {
+      "label": "E_sweep_3.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-12,
+      "theta_on": 0.03216048623462028,
+      "freq_hz": 0.0,
+      "measured_hz": 4.58333,
+      "predicted_hz": 2.916666666666667,
+      "residual_sigma": -1.2858335933269684
+    },
+    {
+      "label": "E_sweep_2.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-11,
+      "theta_on": 0.009976781782820347,
+      "freq_hz": 0.0,
+      "measured_hz": 82.5,
+      "predicted_hz": 73.75,
+      "residual_sigma": -0.9260771499214281
+    },
+    {
+      "label": "E_sweep_3.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-11,
+      "theta_on": 0.013967494495948484,
+      "freq_hz": 0.0,
+      "measured_hz": 8.33333,
+      "predicted_hz": 5.416666666666667,
+      "residual_sigma": -1.5744554375007958
+    },
+    {
+      "label": "E_sweep_2.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-10,
+      "theta_on": 0.007321791829154162,
+      "freq_hz": 0.0,
+      "measured_hz": 95.8333,
+      "predicted_hz": 92.91666666666667,
+      "residual_sigma": -0.2665842815153575
+    },
+    {
+      "label": "E_sweep_3.5sig",
+      "kind": "rate",
+      "ipd_a": 1e-10,
+      "theta_on": 0.010250508560815825,
+      "freq_hz": 0.0,
+      "measured_hz": 1.25,
+      "predicted_hz": 2.916666666666667,
+      "residual_sigma": 1.3505974657658681
+    }
+  ],
+  "holdout_rms_log10": 0.4967567758384826,
+  "holdout_rows": [
+    {
+      "label": "f_resp",
+      "measured_hz": 5030.0,
+      "predicted_hz": 4750.0,
+      "residual_sigma": -0.7025201695915135
+    },
+    {
+      "label": "f_resp",
+      "measured_hz": 4000.0,
+      "predicted_hz": 4000.0,
+      "residual_sigma": 0.0
+    }
+  ]
+}
