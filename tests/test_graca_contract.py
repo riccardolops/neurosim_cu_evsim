@@ -157,9 +157,15 @@ def test_reset_clears_and_reinitializes_epoch():
     assert torch.equal(s.state[22],frame(2.1e-14))
 
 
-def test_unvalidated_fpt_is_explicitly_unavailable():
-    with pytest.raises(NotImplementedError,match='FPT'):
-        sim(stochastic_events=True)
+def test_stochastic_events_and_noise_flags_are_forwarded(monkeypatch):
+    dispatcher=Mock(side_effect=empty)
+    monkeypatch.setattr(model,'evsim_graca_cuda',dispatcher)
+    s=sim(stochastic_events=True,ou_noise=True,add_noise=True)
+    s(frame(),0)
+    s(frame(),10)
+    assert dispatcher.call_args.args[-7] == 1
+    assert dispatcher.call_args.args[-6] == 1
+    assert dispatcher.call_args.args[-5] == 1
 
 
 def test_submicrosecond_analog_step_is_allowed():

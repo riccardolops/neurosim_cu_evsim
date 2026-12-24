@@ -1,0 +1,6 @@
+# calibrate_graca.py fit of output/calibration/synth_obs.csv
+# Replace these keys under simulator_params.graca in config/sensor_model.yaml.
+# The values hold only together with the parameters that were kept fixed.
+    source_follower_capacitance_F: 7.9825e-13  # x/÷ 1.17
+    source_follower_bias_current_A: 1.2157e-10  # x/÷ 1.18
+    feedback_capacitance_F: 8.0261e-16  # x/÷ 1.05

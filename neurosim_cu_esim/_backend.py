@@ -219,8 +219,12 @@ def evsim_graca_cuda(
     thr_on: float,
     thr_off: float,
     refractory_us: float,
+    nonlinear: int,
+    leak_dark: float,
+    leak_photo: float,
     add_noise: int,
     stochastic_events: int,
+    ou_noise: int,
     seed: int,
     frame_index: int,
     init_steady_state: int,
@@ -231,7 +235,12 @@ def evsim_graca_cuda(
     Input and 23-plane nodal state are float64 CUDA tensors. The kernel adds
     dark current, interpolates current samples, and takes steps <= dt_us.
     The optional legacy-named current ceiling is a validation bound, not a
-    saturation law. Stochastic hidden crossings are disabled pending validation.
+    saturation law. ``stochastic_events`` enables the OU first-passage
+    approximation. ``ou_noise`` uses the same OU process with endpoint-only
+    event detection when first-passage optimization is disabled.
+    ``nonlinear`` selects the exponential feedback transistor instead of the
+    linearized one. ``leak_dark`` (V/s at Vsf) and ``leak_photo`` (V/s per A)
+    are the reset-switch leak.
     State is modified in place; callers must reset after any dispatch failure.
     """
     return _neurosim_cu_esim_ext.evsim_graca(
@@ -258,8 +267,12 @@ def evsim_graca_cuda(
         thr_on,
         thr_off,
         refractory_us,
+        nonlinear,
+        leak_dark,
+        leak_photo,
         add_noise,
         stochastic_events,
+        ou_noise,
         seed,
         frame_index,
         init_steady_state,

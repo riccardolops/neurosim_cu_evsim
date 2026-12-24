@@ -192,7 +192,27 @@ Samples define a **linear current trajectory between timestamps**. Internal subs
 
 `contrast_threshold` / `contrast_threshold_off` represent log changes of **optical plus dark** current. The voltage threshold includes finite photoreceptor loop gain and source-follower gain. With default circuit parameters and contrast .2, it is approximately 4.985 mV at Vsf.
 
-`add_noise=True` enables resolved photodiode, photoreceptor and source-follower noise with the paper's one-sided 4qI PSD convention. `stochastic_events=True` now raises explicitly: the former shortcut did not implement the paper's validated OU first-passage process or crossing times. No stochastic acceleration claim is made.
+`add_noise=True` enables resolved photodiode, photoreceptor and source-follower
+noise with the paper's one-sided 4qI PSD convention. `stochastic_events=True`
+advances a runtime OU noise process in substeps of at most 0.2 time constants
+and samples ON/OFF crossings between their endpoints from the OU-bridge
+probability, with inverse-Gaussian crossing times. Event rates match exact OU
+first-passage theory within about 10%, but one OU pole overestimates the full
+circuit's rate by up to about 3x at intermediate currents.
+This is a separate path; compare it with resolved noise and do not treat
+agreement as real-device calibration.
+
+**Large signals.** `large_signal='lpv'` (default) is the paper's model. It drives the linearized circuit with `Ipd*ln(Ipd/base)`, which injects up to `ln(I1/I0)` times the real charge during a pulse shorter than the pixel time constant. `large_signal='nonlinear'` integrates the exponential feedback transistor (implicit step, Newton): same equilibrium, charge conserved, closer to a SPICE pixel for short pulses, 1.4-2.6x slower. Use `lpv` to reproduce the paper and for small or slow signals.
+
+**Bias currents.** `Ipr` and `Isf` set bandwidth and noise. `Ion`, `Ioff`, `Idiff` set the thresholds: `theta_on = k*ln(Ion/Idiff)`, `theta_off = k*ln(Idiff/Ioff)`, `k = kappa_fb/(cap_ratio*kappa_p*kappa_sf*L)`. `Irefr` sets the dead time `refractory_charge/Irefr`. They replace `contrast_threshold(_off)` and `refractory_us`; passing both raises `ValueError`. `cap_ratio`, `kappa_p` and `refractory_charge` are assumptions to be fitted per sensor.
+
+**Leak.** The reset switch leaks `Ileak + leak_photo_ratio*Ipd` (A), which drifts the pixel towards ON and yields periodic ON events; `leak_event_rate_hz(photocurrent)` gives the noise-free rate. Off by default.
+
+To compare background-noise event rates with Fig. 6, run `python scripts/graca_background_sweep.py`. It simulates pixels at constant photocurrent (`--pixels N`, default 1) with separate Philox random subsequences, sweeps threshold in units of stationary Vsf-noise standard deviation and sweeps `dt_us` with stochastic event optimization off/on. `--noise-process ou` uses OU noise for both optimized and endpoint-only detection, matching the paper's process; the default `circuit` instead resolves the three physical shot-noise sources and is not the same benchmark process. Both paths keep `add_noise=True`; use `--stochastic-modes off` or `on` to select a detection path. Each configured frame interval is checked to be an exact integer multiple of every swept timestep, including the kernel's binary64 `ceil` calculation; incompatible values are rejected. The CSV includes aggregate counts, noise model and rates normalized per pixel and relative to the modeled cutoff frequency. Increase `--pixels`, `--measure-frames` and/or `--repeats` for better statistics at high thresholds. Noise states start at zero, so include a stochastic warm-up before measurement.
+
+Plot the generated CSV with `python scripts/plot_graca_background_sweep.py`; pass `--csv path/to/results.csv` and `--out path/to/plot.png` to select other paths. Pass `--reference-csv output/fig6_panel_a_extracted.csv` to overlay extracted Fig. 6A values, and `--single-axes` to show all timestep/mode series in one graph. Repeated trials with the same threshold, timestep and stochastic setting are pooled; zero-event measurements are shown as hollow markers at the plot floor.
+
+To inspect circuit traces for a threshold, run `python scripts/graca_trace_signals.py`. It plots total `Vsf`, total `Vpr` (signal plus PD/PR shot noise), and detector `Vdiff = Vsf - Vref` against the ON/OFF thresholds. The trace is a fresh diagnostic realization; its short sampling frames use different RNG subsequences from the original long-frame sweep.
 
 `init_steady_state` initializes the deterministic mean, not stationary random
 noise. Supply a laser-off background pre-roll and check noise stationarity before
