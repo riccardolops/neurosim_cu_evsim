@@ -1,587 +1,574 @@
 """Calibrate the Graça DVS pixel model against measured event-sensor data.
 
-Workflow
---------
-1. Measure observables on the real sensor (see docs/CALIBRAZIONE_IMX636.md):
-   background rate vs illumination and threshold, frequency response, ...
-   Store them as a CSV with one row per condition (schema below).
-2. ``sensitivity``: check which model parameters the observable set can
-   actually constrain before fitting.
-3. ``fit``: adjust the free parameters (log-space least squares) to the
-   ``calib`` rows; report residuals on untouched ``holdout`` rows.
-4. ``predict``: forward-check any parameter set against any condition.
-5. ``synth``: generate synthetic observations from the model itself, to
-   exercise this pipeline end-to-end before real data arrives.
+Events constrain only some combinations of the circuit parameters. The script
+therefore reports how well each parameter is determined, and refuses to hide it:
 
-Observation CSV schema
-----------------------
-    kind,ipd_a,theta_on,theta_off,freq_hz,modulation,rate_hz,rate_err,split,label
-    rate,1e-11,0.3,0.3,0,0,123.4,12.3,calib,E_sweep
-    freq,1e-11,0.3,0.3,1000,0.5,98.7,9.9,holdout,f_resp
+  sensitivity  which parameters the observations can determine, before fitting
+  fit          least squares on the 'calib' rows, uncertainties, 'holdout' check
+  predict      model values for the conditions in an observation file
+  synth        synthetic observations with known parameters, to test all this
 
-  kind        'rate' (constant background) or 'freq' (sinusoidal modulation)
-  ipd_a       mean optical photocurrent in amperes (0 + dark_current = dark)
-  theta_on    ON contrast threshold, natural-log e-folds of total photocurrent
-  theta_off   OFF contrast threshold (same units); empty -> symmetric
-  freq_hz     modulation frequency (kind='freq'; 0 for kind='rate')
-  modulation  relative modulation depth m in I = I0*(1 + m*sin(2*pi*f*t))
-  rate_hz     measured per-pixel event rate (ON+OFF pooled)
-  rate_err    1-sigma uncertainty on rate_hz (default: 10% relative)
-  split       'calib' or 'holdout' (holdout rows are never fitted)
-  label       free-form
+Measured noise rates alone leave Cpd, Cfb, Cpr and Ipr uncertain by one to two
+decades. Add latencies at several light levels: see docs/CALIBRAZIONE_IMX636.md
+in EBSL.
 
-Units note: the camera sets thresholds in percent luminance change; the model
-uses natural-log e-folds. Conversion hook: theta = ln(1 + percent/100).
-Verify the IMX636 datasheet definition before trusting absolute values.
+Observation CSV (one row per condition; unused columns may be empty)
+--------------------------------------------------------------------
+    kind,ipd_a,theta_on,theta_off,contrast,freq_hz,modulation,value,error,split,label
+    rate,1e-13,0.06,,,,,430,22,calib,bright noise
+    latency,1e-13,0.22,,2,,,660,40,calib,step x2
+    freq,1e-12,0.22,,,200,0.5,520,30,holdout,sine
 
-Examples
---------
-    # Pipeline test on synthetic data (no camera needed)
-    python scripts/calibrate_graca.py synth --perturb --out output/calibration/synth_obs.csv
-    python scripts/calibrate_graca.py fit --observations output/calibration/synth_obs.csv
+  kind       rate:    noise events, ON+OFF, Hz per pixel, constant light
+             latency: median time (us) from a light step to the first event of
+                      the step's polarity. Subtract the readout delay first
+             freq:    events, ON+OFF, Hz per pixel, light I*(1 + m*sin(2*pi*f*t))
+  ipd_a      optical photocurrent before the step (A), without dark current
+  theta_on, theta_off   natural-log contrast; empty theta_off = symmetric.
+             Measure them (S-curve) with slow stimuli; they are not fitted
+  contrast   light after the step / light before it (latency only)
+  error      1-sigma, same unit as value; empty = 10%
+  split      'calib' or 'holdout' (never fitted)
 
-    # Real data
-    python scripts/calibrate_graca.py sensitivity --observations output/calibration/imx636_obs.csv
-    python scripts/calibrate_graca.py fit --observations output/calibration/imx636_obs.csv \
-        --free Cpd,Cfb,Cpr,Csf,Ipr,Isf --out output/calibration/imx636_fit.json
+Example (the synthetic test takes a few minutes)
+-----------------------------------------------
+    python scripts/calibrate_graca.py synth --perturb Csf,Isf,Cfb --out output/calibration/synth_obs.csv
+    python scripts/calibrate_graca.py sensitivity --observations output/calibration/synth_obs.csv
+    python scripts/calibrate_graca.py fit --observations output/calibration/synth_obs.csv --free Csf,Isf,Cfb
 """
 import argparse
 import csv
 import json
 import math
-import sys
 from pathlib import Path
 
 import numpy as np
 
-# Reference parameter set: manual fit to digitized paper traces
-# (scripts/model_final.py, commit 3a77270) + config/sensor_model.yaml.
+# Same values as config/sensor_model.yaml in EBSL. Pass that file with --config
+# so that the parameters held fixed are the ones the pipeline uses.
 DEFAULT_PARAMS = {
-    "Cpd": 71.54e-15,
-    "Cfb": 0.87e-15,
-    "Cpr": 23.72e-15,
-    "Csf": 581.0e-15,
-    "Ipr": 3.0e-9,
-    "Isf": 10.0e-12,
-    "kappa_fb": 0.7,
-    "kappa_sf": 0.7,
-    "VA": 3.0,
-    "UT": 25.8e-3,
-    "dark_current": 1.0e-15,
+    "Cpd": 71.54e-15, "Cfb": 1.0e-15, "Cpr": 23.72e-15, "Csf": 581.0e-15,
+    "Ipr": 3.0e-9, "Isf": 100.0e-12,
+    "kappa_fb": 0.7, "kappa_sf": 0.7, "VA": 3.0, "UT": 25.8e-3,
+    "dark_current": 1.0e-15, "Ileak": 0.0, "leak_photo_ratio": 0.0,
     "refractory_us": 100.0,
+    # Multiplies ipd_a: error of the lux -> ampere conversion, not a pixel value.
+    "current_scale": 1.0,
 }
-
-# Generous log10 bounds for the optimizer; widen only with justification.
-LOG_BOUNDS = {
-    "Cpd": (-16.5, -11.5),
-    "Cfb": (-17.0, -12.0),
-    "Cpr": (-16.5, -11.5),
-    "Csf": (-15.0, -10.5),
-    "Ipr": (-10.5, -5.5),
-    "Isf": (-13.0, -7.5),
-    "kappa_fb": (math.log10(0.05), 0.0),
-    "kappa_sf": (math.log10(0.05), 0.0),
-    "VA": (math.log10(0.5), 1.5),
-    "UT": (math.log10(10e-3), math.log10(50e-3)),
-    "dark_current": (-18.0, -11.0),
+YAML_KEYS = {
+    "Cpd": "photodiode_capacitance_F", "Cfb": "feedback_capacitance_F",
+    "Cpr": "photoreceptor_output_capacitance_F",
+    "Csf": "source_follower_capacitance_F",
+    "Ipr": "photoreceptor_bias_current_A", "Isf": "source_follower_bias_current_A",
+    "kappa_fb": "feedback_subthreshold_slope",
+    "kappa_sf": "source_follower_subthreshold_slope",
+    "VA": "early_voltage_V", "UT": "thermal_voltage_V",
+    "dark_current": "dark_current_A", "Ileak": "reset_leak_current_A",
+    "leak_photo_ratio": "reset_leak_photocurrent_ratio",
+    "refractory_us": "refractory_period_us",
 }
-
-PARAM_NAMES = tuple(DEFAULT_PARAMS)
-
-
-def theta_from_camera_percent(percent: float) -> float:
-    """Map a camera 'percent luminance change' threshold to model e-folds."""
-    return math.log1p(percent / 100.0)
-
-
-def _event_buffer_capacity(pixels: int, frame_us: int, dt_us: float,
-                           refractory_us: float) -> int:
-    """Exact per-frame event bound: refractory limits each pixel to
-    floor(frame_us/refractory_us)+1 events (same logic as the background sweep)."""
-    steps = int(round(frame_us / dt_us))
-    if refractory_us <= 0:
-        per_pixel = steps
-    else:
-        per_pixel = min(steps, int(frame_us // refractory_us) + 1)
-    return pixels * max(1, per_pixel)
+FITTABLE = ("Cpd", "Cfb", "Cpr", "Csf", "Ipr", "Isf", "dark_current", "current_scale")
+MAX_CHANGE_DEX = 1.5   # bounds of the fit around the initial value
+STEP_DEX = 0.08        # finite-difference step: must exceed the event-count noise
+MODEL_ERROR = 0.04     # relative: effect of the 5 us time step on noise rates
+WELL_DETERMINED_DEX = 0.15
+FIELDS = ("kind", "ipd_a", "theta_on", "theta_off", "contrast", "freq_hz",
+          "modulation", "value", "error", "split", "label")
 
 
-def _check_frame_dt(frame_us: int, dt_us: float) -> int:
-    steps = frame_us / dt_us
-    if not math.isfinite(steps) or steps <= 0 or steps != int(steps):
-        raise ValueError(f"frame_us={frame_us} must be an integer multiple of dt_us={dt_us}")
-    return int(steps)
+# ---------------------------------------------------------------- simulation
 
+class Simulation:
+    """Simulate observation rows; rows sharing thresholds run as one array."""
 
-def simulate_rate(params: dict, ipd_a: float, theta_on: float,
-                  theta_off: float | None, freq_hz: float = 0.0,
-                  modulation: float = 0.0, *, pixels: int = 16,
-                  dt_us: float = 1.0, frames_per_period: int = 50,
-                  periods: float = 5.0, warmup_periods: float = 1.0,
-                  seed: int = 0, device: str = "cuda") -> dict:
-    """Run the CUDA kernel and return the pooled per-pixel event rate.
+    def __init__(self, *, pixels=2048, dt_us=5.0, seed=0, large_signal="lpv",
+                 device="cuda"):
+        self.pixels, self.dt_us, self.seed = pixels, dt_us, seed
+        self.large_signal, self.device = large_signal, device
 
-    Constant background: 1 ms frames, 30 warmup + 300 measured frames.
-    Modulated input: frame_us gives >= ``frames_per_period`` samples per
-    modulation period; after a DC warmup the input is modulated for one
-    uncounted settling period, then ``periods`` counted periods.
-    Resolved shot noise (add_noise, no stochastic_events) is the reference
-    path this calibration trusts.
-    """
-    import torch
-    from neurosim_cu_esim import GracaDVSSimulator
+    def __call__(self, rows, params):
+        """Return (values, relative statistical error of each value)."""
+        groups = {}
+        for index, row in enumerate(rows):
+            key = (row["kind"], row["theta_on"], row["theta_off"],
+                   row["freq_hz"] if row["kind"] == "freq" else None)
+            groups.setdefault(key, []).append(index)
+        values, errors = np.zeros(len(rows)), np.zeros(len(rows))
+        for (kind, *_), indices in groups.items():
+            run = {"rate": self._rate, "freq": self._freq, "latency": self._latency}[kind]
+            values[indices], errors[indices] = run([rows[i] for i in indices], params)
+        return values, errors
 
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA unavailable; the Graça kernel requires a GPU")
+    def _start(self, rows, params, frame_us):
+        import torch
+        from neurosim_cu_esim import GracaDVSSimulator
 
-    if freq_hz > 0:
-        frame_us = max(1, int(round(1e6 / freq_hz / frames_per_period)))
-        dc_warmup = 30
-        mod_warmup = max(1, int(round(warmup_periods * frames_per_period)))
-        meas_frames = int(round(periods * frames_per_period))
-        total_frames = dc_warmup + mod_warmup + meas_frames
-    else:
-        frame_us = 1000
-        dc_warmup, mod_warmup, meas_frames = 30, 0, 300
-        total_frames = dc_warmup + meas_frames
-    dt_us = min(dt_us, float(frame_us))
-    _check_frame_dt(frame_us, dt_us)
+        circuit = {k: v for k, v in params.items() if k != "current_scale"}
+        steps = math.ceil(frame_us / self.dt_us)
+        refractory = params["refractory_us"]
+        per_pixel = steps if refractory <= 0 else min(steps, int(frame_us // refractory) + 1)
+        sim = GracaDVSSimulator(
+            width=self.pixels, height=len(rows), dt_us=self.dt_us, seed=self.seed,
+            contrast_threshold=rows[0]["theta_on"],
+            contrast_threshold_off=rows[0]["theta_off"],
+            large_signal=self.large_signal, add_noise=True,
+            max_events=self.pixels * len(rows) * per_pixel, device=self.device, **circuit)
+        light = torch.tensor([r["ipd_a"] * params["current_scale"] for r in rows],
+                             dtype=torch.float64, device=self.device)
+        image = light[:, None].expand(-1, self.pixels).contiguous()
+        sim(image, 0)
+        return sim, image
 
-    refractory_us = params.get("refractory_us", 100.0)
-    sim = GracaDVSSimulator(
-        width=pixels, height=1,
-        Cpd=params["Cpd"], Cfb=params["Cfb"], Cpr=params["Cpr"],
-        Csf=params["Csf"], Ipr=params["Ipr"], Isf=params["Isf"],
-        kappa_fb=params["kappa_fb"], kappa_sf=params["kappa_sf"],
-        VA=params["VA"], UT=params["UT"],
-        dark_current=params["dark_current"],
-        contrast_threshold=theta_on,
-        contrast_threshold_off=theta_off,
-        refractory_us=refractory_us,
-        dt_us=dt_us,
-        add_noise=True,
-        stochastic_events=False,
-        init_steady_state=True,
-        max_events=_event_buffer_capacity(pixels, frame_us, dt_us, refractory_us),
-        seed=seed,
-        device=device,
-    )
+    def _add(self, counts, events):
+        import torch
+        if events is not None:
+            pixel = events.y.long() * self.pixels + events.x.long()
+            counts += torch.bincount(pixel, minlength=counts.numel())
 
-    image = torch.full((1, pixels), float(ipd_a), dtype=torch.float64, device=device)
-    sim(image, 0)
+    def _summary(self, counts, n_rows, elapsed_s):
+        """Rate and its relative error, from the spread between pixels.
 
-    events = 0
-    elapsed_us = 0
-    measure_start = dc_warmup + mod_warmup
-    for frame_index in range(1, total_frames + 1):
-        t_us = frame_index * frame_us
-        if freq_hz > 0 and frame_index > dc_warmup:
-            t_s = (frame_index - dc_warmup) * frame_us * 1e-6
-            value = ipd_a * (1.0 + modulation * math.sin(2.0 * math.pi * freq_hz * t_s))
-            image.fill_(max(0.0, value))
-        ev = sim(image, t_us)
-        if frame_index > measure_start:
-            elapsed_us += frame_us
-            if ev is not None:
-                events += int(ev.p.numel())
+        Noise events come in clusters, so the Poisson error would be too small.
+        """
+        per_pixel = counts.view(n_rows, -1).double()
+        mean = per_pixel.mean(1).cpu().numpy()
+        error = (per_pixel.std(1) / math.sqrt(self.pixels)).cpu().numpy()
+        # No events: use half an event, uncertain by about a factor e.
+        value = np.where(mean > 0, mean, 0.5 / self.pixels)
+        return value / elapsed_s, np.where(mean > 0, error / value, 1.0)
 
-    if elapsed_us <= 0:
-        raise RuntimeError("no measurement window collected")
-    elapsed_s = elapsed_us * 1e-6
-    return {
-        "rate_hz": events / (pixels * elapsed_s),
-        "floor_hz": 0.5 / (pixels * elapsed_s),  # sub-1-event upper bound
-        "events": events,
-        "elapsed_s": elapsed_s,
-        "frame_us": frame_us,
-    }
+    def _rate(self, rows, params, frame_us=5000, warmup=4, measured=10):
+        import torch
+        sim, image = self._start(rows, params, frame_us)
+        counts = torch.zeros(image.numel(), dtype=torch.int64, device=self.device)
+        for i in range(1, warmup + measured + 1):
+            events = sim(image, i * frame_us)
+            if i > warmup:
+                self._add(counts, events)
+        return self._summary(counts, len(rows), measured * frame_us * 1e-6)
+
+    def _freq(self, rows, params, frames_per_period=50, warmup=1, periods=4):
+        import torch
+        frame_us = max(1, round(1e6 / rows[0]["freq_hz"] / frames_per_period))
+        settle_us = 20000
+        sim, image = self._start(rows, params, max(frame_us, 2000))
+        for i in range(1, 11):
+            sim(image, i * settle_us // 10)
+        depth = torch.tensor([r["modulation"] for r in rows], dtype=torch.float64,
+                             device=self.device)[:, None]
+        counts = torch.zeros(image.numel(), dtype=torch.int64, device=self.device)
+        for i in range(1, (warmup + periods) * frames_per_period + 1):
+            phase = 2 * math.pi * rows[0]["freq_hz"] * i * frame_us * 1e-6
+            events = sim(image * (1 + depth * math.sin(phase)), settle_us + i * frame_us)
+            if i > warmup * frames_per_period:
+                self._add(counts, events)
+        elapsed_s = periods * frames_per_period * frame_us * 1e-6
+        return self._summary(counts, len(rows), elapsed_s)
+
+    def _latency(self, rows, params, frame_us=2000, warmup=10, window=10):
+        import torch
+        sim, image = self._start(rows, params, frame_us)
+        for i in range(1, warmup + 1):
+            sim(image, i * frame_us)
+        start = warmup * frame_us
+        contrast = torch.tensor([r["contrast"] for r in rows], dtype=torch.float64,
+                                device=self.device)
+        stepped = image * contrast[:, None]
+        first = torch.full((image.numel(),), float(window * frame_us),
+                           dtype=torch.float64, device=self.device)
+        sim(stepped, start + 1)  # 1 us edge
+        for i in range(1, window + 1):
+            events = sim(stepped, start + 1 + i * frame_us)
+            if events is None:
+                continue
+            row = events.y.long()
+            wanted = events.p.bool() == (contrast > 1)[row]
+            pixel = (row * self.pixels + events.x.long())[wanted]
+            delay = events.t.to(torch.float64)[wanted] - start
+            first.scatter_reduce_(0, pixel, delay, "amin")
+            if bool((first.view(len(rows), -1) < window * frame_us)
+                    .double().mean(1).min() > 0.5):
+                break
+        # Median and its 1-sigma order statistics.
+        half = 0.5 / math.sqrt(self.pixels)
+        levels = torch.tensor([0.5 - half, 0.5, 0.5 + half], dtype=torch.float64,
+                              device=self.device)
+        low, median, high = torch.quantile(
+            first.view(len(rows), -1), levels, dim=1).cpu().numpy()
+        return median, (high - low) / (2 * median)
 
 
 # ---------------------------------------------------------------- observations
 
-def read_observations(path: Path) -> list[dict]:
+def read_observations(path):
+    with Path(path).open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        missing = {"kind", "ipd_a", "theta_on", "value"} - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"{path}: missing columns {sorted(missing)}")
+        raw_rows = list(reader)
     rows = []
-    with path.open(newline="", encoding="utf-8") as fh:
-        for raw in csv.DictReader(fh):
-            row = {
-                "kind": raw["kind"].strip(),
-                "ipd_a": float(raw["ipd_a"]),
-                "theta_on": float(raw["theta_on"]),
-                "theta_off": (float(raw["theta_off"])
-                              if (raw.get("theta_off") or "").strip() else None),
-                "freq_hz": float(raw.get("freq_hz") or 0.0),
-                "modulation": float(raw.get("modulation") or 0.0),
-                "rate_hz": float(raw["rate_hz"]),
-                "rate_err": (float(raw["rate_err"])
-                             if (raw.get("rate_err") or "").strip() else None),
-                "split": (raw.get("split") or "calib").strip(),
-                "label": (raw.get("label") or "").strip(),
-            }
-            if row["rate_hz"] <= 0:
-                raise ValueError(f"rate_hz must be positive in row {row['label']}")
-            if row["rate_err"] is not None and row["rate_err"] <= 0:
-                raise ValueError(f"rate_err must be positive in row {row['label']}")
-            rows.append(row)
+    for number, raw in enumerate(raw_rows, start=2):
+        def cell(name, default=None):
+            text = (raw.get(name) or "").strip()
+            return float(text) if text else default
+        row = {
+            "kind": raw["kind"].strip(), "ipd_a": cell("ipd_a"),
+            "theta_on": cell("theta_on"), "theta_off": cell("theta_off"),
+            "contrast": cell("contrast"), "freq_hz": cell("freq_hz"),
+            "modulation": cell("modulation"), "value": cell("value"),
+            "split": (raw.get("split") or "").strip() or "calib",
+            "label": (raw.get("label") or "").strip(),
+        }
+        where = f"{path}, line {number}"
+        if row["kind"] not in ("rate", "latency", "freq"):
+            raise ValueError(f"{where}: unknown kind {row['kind']!r}")
+        if row["split"] not in ("calib", "holdout"):
+            raise ValueError(f"{where}: split must be calib or holdout")
+        if row["value"] is None or row["value"] <= 0:
+            raise ValueError(f"{where}: value must be positive")
+        if row["kind"] == "latency" and (not row["contrast"] or row["contrast"] <= 0
+                                         or row["contrast"] == 1):
+            raise ValueError(f"{where}: latency needs a contrast other than 1")
+        if row["kind"] == "freq" and not (row["freq_hz"] and row["modulation"]):
+            raise ValueError(f"{where}: freq needs freq_hz and modulation")
+        row["error"] = cell("error", 0.1 * row["value"])
+        if row["error"] <= 0:
+            raise ValueError(f"{where}: error must be positive")
+        rows.append(row)
     if not rows:
         raise ValueError(f"no observations in {path}")
     return rows
 
 
-def predict_all(rows: list[dict], params: dict, *, pixels: int, dt_us: float,
-                seed: int, device: str, frames_per_period: int = 50,
-                periods: float = 5.0) -> list[dict]:
-    out = []
-    for i, row in enumerate(rows):
-        print(f"  simulating {i + 1}/{len(rows)} ({row['label'] or row['kind']}) ...",
-              flush=True)
-        out.append(simulate_rate(
-            params, row["ipd_a"], row["theta_on"], row["theta_off"],
-            freq_hz=row["freq_hz"], modulation=row["modulation"],
-            pixels=pixels, dt_us=dt_us, seed=seed, device=device,
-            frames_per_period=frames_per_period, periods=periods,
-        ))
+def sigma_dex(rows, simulation_error):
+    """Total error of each row (measurement, simulation, time step), in decades."""
+    measured = np.array([r["error"] / r["value"] for r in rows])
+    return np.sqrt(measured**2 + simulation_error**2 + MODEL_ERROR**2) / math.log(10)
+
+
+# ---------------------------------------------------------------- estimation
+
+def with_offsets(params, names, offsets):
+    out = dict(params)
+    for name, offset in zip(names, offsets):
+        out[name] = params[name] * 10.0**offset
     return out
 
 
-def _params_from(log_values: np.ndarray, free: list[str], fixed: dict) -> dict:
-    params = dict(fixed)
-    params.update({name: 10.0**x for name, x in zip(free, log_values)})
+def jacobian(simulation, rows, params, names, offsets, sigma):
+    """d(residual in sigma) / d(log10 parameter), central differences.
+
+    Every run uses the same random seed, so most of the noise cancels.
+    """
+    columns = []
+    for j in range(len(names)):
+        shift = np.zeros(len(names))
+        shift[j] = STEP_DEX
+        high, _ = simulation(rows, with_offsets(params, names, offsets + shift))
+        low, _ = simulation(rows, with_offsets(params, names, offsets - shift))
+        columns.append(np.log10(high / low) / (2 * STEP_DEX) / sigma)
+    return np.array(columns).T
+
+
+def uncertainties(jac):
+    """1-sigma of each parameter (decades) with all the others free."""
+    if jac.shape[0] < jac.shape[1]:
+        return np.full(jac.shape[1], np.inf)
+    _, s, vt = np.linalg.svd(jac, full_matrices=False)
+    if s[-1] <= 1e-9 * s[0]:
+        return np.full(jac.shape[1], np.inf)
+    return np.sqrt(((vt.T / s) ** 2).sum(1))
+
+
+def determined_subset(jac, names):
+    """Fix the least determined parameter until all the others are determined."""
+    keep = list(range(len(names)))
+    while keep:
+        sigma = uncertainties(jac[:, keep])
+        if np.isfinite(sigma).all() and sigma.max() <= WELL_DETERMINED_DEX:
+            break
+        if np.isfinite(sigma).all():
+            worst = int(np.argmax(sigma))
+        else:
+            worst = int(np.argmin(np.linalg.norm(jac[:, keep], axis=0)))
+        keep.pop(worst)
+    return [names[i] for i in keep]
+
+
+def fit(simulation, rows, params, names, max_nfev=12):
+    from scipy.optimize import least_squares
+
+    target = np.array([r["value"] for r in rows])
+    x = np.zeros(len(names))
+    # The simulation error depends on the event count, hence on the parameters:
+    # fit with the starting errors, then again with those at the first solution.
+    for round_number in (1, 2):
+        _, error = simulation(rows, with_offsets(params, names, x))
+        sigma = sigma_dex(rows, error)
+
+        def residual(x):
+            model, _ = simulation(rows, with_offsets(params, names, x))
+            value = np.log10(model / target) / sigma
+            print(f"  round {round_number} chi2 = {value @ value:9.2f}  " + "  ".join(
+                f"{n}={params[n] * 10**o:.3g}" for n, o in zip(names, x)), flush=True)
+            return value
+
+        result = least_squares(
+            residual, x,
+            jac=lambda x: jacobian(simulation, rows, params, names, x, sigma),
+            bounds=(-MAX_CHANGE_DEX, MAX_CHANGE_DEX), x_scale=0.3,
+            ftol=1e-2, xtol=1e-2, gtol=1e-3, max_nfev=max_nfev)
+        x = result.x
+    dof = len(rows) - len(names)
+    chi2 = float(result.fun @ result.fun)
+    # A poor fit means underestimated errors or a wrong model: widen, never shrink.
+    widen = math.sqrt(max(1.0, chi2 / dof)) if dof > 0 else 1.0
+    return {
+        "params": with_offsets(params, names, result.x),
+        "sigma_dex": uncertainties(result.jac) * widen,
+        "at_bound": [n for n, o in zip(names, result.x) if abs(o) > 0.98 * MAX_CHANGE_DEX],
+        "chi2": chi2, "dof": dof, "residuals": result.fun,
+        "converged": bool(result.success),
+    }
+
+
+# ---------------------------------------------------------------- commands
+
+def load_params(args):
+    params = dict(DEFAULT_PARAMS)
+    if args.config:
+        import yaml
+        config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+        section = config["simulator_params"]["graca"]
+        for name, key in YAML_KEYS.items():
+            if section.get(key) is not None:
+                params[name] = float(section[key])
+        args.large_signal = args.large_signal or section.get("large_signal_model")
+    for item in args.set:
+        name, separator, value = item.partition("=")
+        if name not in params or not separator:
+            raise SystemExit(f"--set expects NAME=VALUE with NAME in {list(params)}")
+        params[name] = float(value)
     return params
 
 
-def _residuals(log_values: np.ndarray, rows: list[dict], free: list[str],
-               fixed: dict, *, pixels: int, dt_us: float, seed: int,
-               device: str) -> tuple[np.ndarray, list[dict], np.ndarray]:
-    """Return (weighted residuals in sigma, per-row sims, raw log10 diffs).
+def parse_names(text):
+    names = [n.strip() for n in text.split(",") if n.strip()]
+    unknown = [n for n in names if n not in FITTABLE]
+    if unknown or not names or len(set(names)) != len(names):
+        raise SystemExit(f"choose distinct parameters among {FITTABLE}, got {names}")
+    return names
 
-    Raw log10 diff = log10(predicted) - log10(measured), unit-free: what the
-    sensitivity analysis needs. Weighted residual divides it by the row's
-    relative sigma expressed in log10 units.
-    """
-    params = _params_from(log_values, free, fixed)
-    sims = predict_all(rows, params, pixels=pixels, dt_us=dt_us, seed=seed,
-                       device=device)
-    res, raw = [], []
-    for row, sim in zip(rows, sims):
-        meas = row["rate_hz"]
-        pred = sim["rate_hz"]
-        sigma_rel = row["rate_err"] / meas if row["rate_err"] else 0.10
-        denom = sigma_rel / math.log(10.0)
-        if pred <= 0:
-            diff = math.log10(sim["floor_hz"]) - math.log10(meas)
+
+def make_simulation(args):
+    return Simulation(pixels=args.pixels, dt_us=args.dt_us, seed=args.seed,
+                      large_signal=args.large_signal or "lpv", device=args.device)
+
+
+def describe(row):
+    text = f"{row['kind']:<7} {row['ipd_a']:.2e} A  theta {row['theta_on']:.3g}"
+    return f"{text}  {row['label']}"
+
+
+def factor(dex):
+    return f"x/÷ {10**dex:.2f}" if math.isfinite(dex) and dex < 6 else "undetermined"
+
+
+def cmd_sensitivity(args):
+    params, names = load_params(args), parse_names(args.free)
+    rows = [r for r in read_observations(args.observations) if r["split"] == "calib"]
+    if not rows:
+        raise SystemExit("no 'calib' rows")
+    simulation = make_simulation(args)
+    _, error = simulation(rows, params)
+    jac = jacobian(simulation, rows, params, names, np.zeros(len(names)),
+                   sigma_dex(rows, error))
+    alone = [uncertainties(jac[:, [j]])[0] if jac[:, j].any() else math.inf
+             for j in range(len(names))]
+    print(f"{len(rows)} observations. Expected 1-sigma uncertainty:")
+    print(f"  {'parameter':<14} {'all others known':<18} all listed free")
+    for name, single, joint in zip(names, alone, uncertainties(jac)):
+        print(f"  {name:<14} {factor(single):<18} {factor(joint)}")
+    subset = determined_subset(jac, names)
+    print("Determined together (within a factor "
+          f"{10**WELL_DETERMINED_DEX:.1f}): {','.join(subset) or 'none'}")
+    fixed = [n for n in names if n not in subset]
+    if fixed:
+        print(f"Keep fixed, or add observations: {','.join(fixed)}")
+    return subset
+
+
+def write_yaml(path, names, result, observations):
+    lines = [
+        f"# calibrate_graca.py fit of {observations}",
+        "# Replace these keys under simulator_params.graca in config/sensor_model.yaml.",
+        "# The values hold only together with the parameters that were kept fixed.",
+    ]
+    for name, sigma in zip(names, result["sigma_dex"]):
+        value = result["params"][name]
+        if name == "current_scale":
+            lines.append(f"# current_scale = {value:.4g} ({factor(sigma)}): correct the "
+                         "lux -> ampere conversion, not the sensor")
         else:
-            diff = math.log10(pred) - math.log10(meas)
-        raw.append(diff)
-        res.append(diff / denom)
-    return np.asarray(res), sims, np.asarray(raw)
+            lines.append(f"    {YAML_KEYS[name]}: {value:.4e}  # {factor(sigma)}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-# ---------------------------------------------------------------- fit
-
-def cmd_fit(args) -> None:
-    from scipy.optimize import least_squares
-
-    rows = read_observations(Path(args.observations))
-    free = [name.strip() for name in args.free.split(",") if name.strip()]
-    unknown = [name for name in free if name not in PARAM_NAMES]
-    if unknown:
-        raise SystemExit(f"unknown parameters: {unknown}; known: {PARAM_NAMES}")
-    fixed = {name: value for name, value in DEFAULT_PARAMS.items() if name not in free}
-    if args.refractory_us is not None:
-        fixed["refractory_us"] = args.refractory_us
-
+def cmd_fit(args):
+    params, names = load_params(args), parse_names(args.free)
+    rows = read_observations(args.observations)
     calib = [r for r in rows if r["split"] == "calib"]
     holdout = [r for r in rows if r["split"] == "holdout"]
-    if not calib:
-        raise SystemExit("no 'calib' rows to fit")
+    if len(calib) <= len(names):
+        raise SystemExit(f"{len(calib)} calib rows cannot determine {len(names)} parameters")
+    simulation = make_simulation(args)
+    print(f"Fitting {names} on {len(calib)} rows, {len(holdout)} held out")
+    result = fit(simulation, calib, params, names, args.max_nfev)
 
-    initial = {}
-    for name in free:
-        override = getattr(args, f"initial_{name}")
-        initial[name] = override if override is not None else DEFAULT_PARAMS[name]
-    x0 = np.array([math.log10(initial[name]) for name in free])
-    bounds_lo = np.array([LOG_BOUNDS[name][0] for name in free])
-    bounds_hi = np.array([LOG_BOUNDS[name][1] for name in free])
+    print(f"chi2/dof = {result['chi2']:.1f}/{result['dof']}")
+    report = {"observations": str(args.observations), "large_signal": simulation.large_signal,
+              "free": {}, "fixed": {n: v for n, v in params.items() if n not in names},
+              "chi2": result["chi2"], "dof": result["dof"], "converged": result["converged"],
+              "rows": []}
+    problems = []
+    for name, sigma in zip(names, result["sigma_dex"]):
+        value = result["params"][name]
+        print(f"  {name:<14} {params[name]:.4g} -> {value:.4g}  {factor(sigma)}")
+        report["free"][name] = {"initial": params[name], "fitted": value,
+                                "sigma_dex": sigma if math.isfinite(sigma) else None}
+        if sigma > WELL_DETERMINED_DEX:
+            problems.append(f"{name} is not determined by these observations: fix it")
+    if result["at_bound"]:
+        problems.append(f"at the edge of the search range: {result['at_bound']}")
+    if not result["converged"]:
+        problems.append("not converged: raise --max-nfev")
+    if result["chi2"] > 2 * result["dof"]:
+        problems.append("poor fit: errors underestimated or model not adequate")
 
-    print(f"Fitting {len(free)} parameters on {len(calib)} calib rows "
-          f"({len(holdout)} holdout rows held out)")
-
-    def fun(x):
-        res, _, _ = _residuals(x, calib, free, fixed, pixels=args.pixels,
-                               dt_us=args.dt_us, seed=args.seed, device=args.device)
-        return res
-
-    result = least_squares(fun, x0, bounds=(bounds_lo, bounds_hi),
-                           xtol=1e-3, ftol=1e-3, gtol=1e-3, max_nfev=args.max_nfev,
-                           # Event counts are integers: a tiny parameter step
-                           # changes nothing, so the finite-difference Jacobian
-                           # needs a step large enough to move the statistics
-                           # (same convention as the sensitivity analysis).
-                           diff_step=args.diff_step)
-    fitted = {name: 10.0**x for name, x in zip(free, result.x)}
-
-    res_calib, sims_calib, _ = _residuals(result.x, calib, free, fixed,
-                                          pixels=args.pixels, dt_us=args.dt_us,
-                                          seed=args.seed, device=args.device)
-    report = {
-        "free_parameters": {name: {"initial": initial[name], "fitted": fitted[name]}
-                            for name in free},
-        "fixed_parameters": fixed,
-        "cost": float(result.cost),
-        "calib_rms_log10": float(np.sqrt(np.mean(res_calib**2))),
-        "calib_rows": [
-            {"label": row["label"], "kind": row["kind"], "ipd_a": row["ipd_a"],
-             "theta_on": row["theta_on"], "freq_hz": row["freq_hz"],
-             "measured_hz": row["rate_hz"], "predicted_hz": sim["rate_hz"],
-             "residual_sigma": r}
-            for row, sim, r in zip(calib, sims_calib, res_calib)
-        ],
-    }
+    residuals = list(result["residuals"])
     if holdout:
-        res_hold, sims_hold, _ = _residuals(result.x, holdout, free, fixed,
-                                            pixels=args.pixels, dt_us=args.dt_us,
-                                            seed=args.seed, device=args.device)
-        report["holdout_rms_log10"] = float(np.sqrt(np.mean(res_hold**2)))
-        report["holdout_rows"] = [
-            {"label": row["label"], "measured_hz": row["rate_hz"],
-             "predicted_hz": sim["rate_hz"], "residual_sigma": r}
-            for row, sim, r in zip(holdout, sims_hold, res_hold)
-        ]
+        model, error = simulation(holdout, result["params"])
+        held = np.log10(model / [r["value"] for r in holdout]) / sigma_dex(holdout, error)
+        residuals += list(held)
+        rms = float(np.sqrt(np.mean(held**2)))
+        report["holdout_rms_sigma"] = rms
+        print(f"holdout: RMS residual {rms:.2f} sigma over {len(holdout)} rows")
+        if rms > 2:
+            problems.append("holdout rows are not predicted")
+    for row, residual in zip(calib + holdout, residuals):
+        report["rows"].append({**row, "residual_sigma": float(residual)})
+    report["problems"] = problems
+    for problem in problems:
+        print(f"WARNING: {problem}")
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"\nFit cost={result.cost:.3f}, calib RMS={report['calib_rms_log10']:.2f} "
-          "sigma(log10)")
-    if "holdout_rms_log10" in report:
-        print(f"holdout RMS={report['holdout_rms_log10']:.2f} sigma(log10)")
-    for name in free:
-        print(f"  {name}: {initial[name]:.4g} -> {fitted[name]:.4g}")
-    print(f"Saved {out_path}")
-
-    yaml_path = out_path.with_suffix(".yaml")
-    lines = ["# Auto-generated by calibrate_graca.py — merge into config/sensor_model.yaml",
-             "# simulator_params.graca (only calibrated keys that moved):"]
-    moved = False
-    for name in free:
-        if abs(math.log10(fitted[name] / initial[name])) > 0.02:
-            lines.append(f"    {name}: {fitted[name]:.6g}")
-            moved = True
-    if not moved:
-        lines.append("    # (no parameter moved more than 2%)")
-    yaml_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Saved {yaml_path}")
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_yaml(out.with_suffix(".yaml"), names, result, args.observations)
+    print(f"Saved {out} and {out.with_suffix('.yaml')}")
+    return report
 
 
-# ---------------------------------------------------------------- sensitivity
-
-def cmd_sensitivity(args) -> None:
-    rows = read_observations(Path(args.observations))
-    calib = [r for r in rows if r["split"] == "calib"]
-    free = [name.strip() for name in args.free.split(",") if name.strip()]
-    unknown = [name for name in free if name not in PARAM_NAMES]
-    if unknown:
-        raise SystemExit(f"unknown parameters: {unknown}; known: {PARAM_NAMES}")
-    fixed = {name: value for name, value in DEFAULT_PARAMS.items() if name not in free}
-    x0 = np.array([math.log10(DEFAULT_PARAMS[name]) for name in free])
-    h = 0.02  # log10 step for central differences
-
-    print(f"Sensitivity of {len(calib)} observables to {len(free)} parameters "
-          f"(central differences, h={h} dex)")
-    J = np.zeros((len(calib), len(free)))
-    for j, name in enumerate(free):
-        plus = x0.copy()
-        minus = x0.copy()
-        plus[j] += h
-        minus[j] -= h
-        _, _, raw_plus = _residuals(plus, calib, free, fixed, pixels=args.pixels,
-                                    dt_us=args.dt_us, seed=args.seed, device=args.device)
-        _, _, raw_minus = _residuals(minus, calib, free, fixed, pixels=args.pixels,
-                                     dt_us=args.dt_us, seed=args.seed, device=args.device)
-        J[:, j] = (raw_plus - raw_minus) / (2 * h)
-
-    col_norm = np.linalg.norm(J, axis=0)
-    print(f"{'parameter':<14} {'||J_col||':>10}  verdict")
-    weak = []
-    for name, norm in zip(free, col_norm):
-        verdict = "weak" if norm < 0.5 else ("moderate" if norm < 2.0 else "strong")
-        if norm < 0.5:
-            weak.append(name)
-        print(f"{name:<14} {norm:>10.3f}  {verdict}")
-    if weak:
-        print(f"\nWARNING: weakly identifiable from this observable set: {weak}. "
-              "Fix them to literature/SPICE priors or add observables "
-              "(ISI/time-correlation, frequency response, step latency).")
-
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(["parameter"] + [f"dlog10rate_dlog10p[{r['label'] or r['kind']}]"
-                                         for r in calib])
-        for j, name in enumerate(free):
-            writer.writerow([name] + [f"{J[i, j]:.4f}" for i in range(len(calib))])
-    print(f"Saved {out_path}")
+def cmd_predict(args):
+    params = load_params(args)
+    rows = read_observations(args.observations)
+    values, _ = make_simulation(args)(rows, params)
+    for row, value in zip(rows, values):
+        unit = "us" if row["kind"] == "latency" else "Hz"
+        print(f"  {describe(row):<60} measured {row['value']:.4g}  model {value:.4g} {unit}")
 
 
-# ---------------------------------------------------------------- predict / synth
-
-def cmd_predict(args) -> None:
-    params = dict(DEFAULT_PARAMS)
-    if args.params_json:
-        params.update(json.loads(Path(args.params_json).read_text(encoding="utf-8")))
-    result = simulate_rate(params, args.ipd_a, args.theta_on, args.theta_off,
-                           freq_hz=args.freq_hz, modulation=args.modulation,
-                           pixels=args.pixels, dt_us=args.dt_us, seed=args.seed,
-                           device=args.device)
-    print(json.dumps(result, indent=2))
-
-
-def cmd_synth(args) -> None:
-    """Generate synthetic observations from DEFAULT_PARAMS (pipeline test).
-
-    Thresholds are chosen as multiples of the stationary Vsf-noise sigma at
-    each illumination level (the same convention as Fig. 6A and
-    graca_background_sweep.py), because the model's contrast_threshold maps
-    to volts through a current-dependent loop gain.
-    """
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from graca_background_sweep import stationary_vsf_sigma
-
-    params = dict(DEFAULT_PARAMS)
-    if args.perturb:
-        rng = np.random.default_rng(args.seed + 9999)
-        print("Synthetic 'truth' uses perturbed parameters:")
-        for name in ("Cpd", "Cfb", "Cpr", "Csf", "Ipr", "Isf"):
-            params[name] *= 10.0 ** rng.uniform(-0.3, 0.3)
-            print(f"  {name}: {DEFAULT_PARAMS[name]:.4g} -> {params[name]:.4g}")
-
-    # e-fold threshold equivalent to `sigma` stationary-noise sigmas at a
-    # given total photocurrent (mirrors graca_background_sweep.main).
-    def contrast_for_sigma(total_a: float, sigma: float) -> float:
-        sigma_v, _ = stationary_vsf_sigma(total_a, Ipr=params["Ipr"],
-                                          Cpd=params["Cpd"], Cfb=params["Cfb"],
-                                          Cpr=params["Cpr"], Csf=params["Csf"],
-                                          Isf=params["Isf"],
-                                          kappa_fb=params["kappa_fb"],
-                                          kappa_sf=params["kappa_sf"],
-                                          VA=params["VA"], UT=params["UT"])
-        loop_gain = params["kappa_fb"] ** 2 * params["VA"] / (2 * params["UT"])
-        gain = (params["kappa_sf"] * params["UT"] / params["kappa_fb"]
-                * loop_gain / (1 + loop_gain))
-        return sigma * sigma_v / gain
-
+def synthetic_design():
+    """Conditions of the protocol: 1 to 3000 lux at 7.7 fA/lux."""
     rows = []
-    # Rate vs illumination at two noise-sigma thresholds (calib) ...
-    for ipd in (1e-13, 1e-12, 1e-11, 1e-10):
-        total = ipd + params["dark_current"]
-        for sigma in (2.5, 3.5):
-            rows.append(("rate", ipd, contrast_for_sigma(total, sigma), None,
-                         0.0, 0.0, "calib", f"E_sweep_{sigma}sig"))
-    # ... frequency response (holdout) and a dark row (calib).
-    dark_total = params["dark_current"]
-    for freq in (200.0, 2000.0):
-        rows.append(("freq", 1e-11, contrast_for_sigma(1e-11 + dark_total, 3.0),
-                     None, freq, 0.5, "holdout", "f_resp"))
-    rows.append(("rate", 0.0, contrast_for_sigma(dark_total, 3.0), None,
-                 0.0, 0.0, "calib", "dark"))
 
-    out = []
-    for kind, ipd, theta, theta_off, freq, mod, split, label in rows:
-        sim = simulate_rate(params, ipd, theta, theta_off, freq_hz=freq,
-                            modulation=mod, pixels=args.pixels, dt_us=args.dt_us,
-                            seed=args.seed, device=args.device)
-        rate = sim["rate_hz"]
-        if rate <= 0:
-            print(f"  {label:<16} ipd={ipd:.1e} -> 0 events; row dropped "
-                  "(real protocols should pick thresholds with measurable rates)")
-            continue
-        # Synthetic 'measurement' error: Poisson-like + 5% systematic.
-        err = math.sqrt(max(rate, 1.0) / (args.pixels * sim["elapsed_s"])) + 0.05 * rate
-        out.append({
-            "kind": kind, "ipd_a": ipd, "theta_on": theta,
-            "theta_off": theta_off if theta_off is not None else "",
-            "freq_hz": freq, "modulation": mod,
-            "rate_hz": f"{rate:.6g}", "rate_err": f"{err:.6g}",
-            "split": split, "label": label,
-        })
-        print(f"  {label:<10} ipd={ipd:.1e} theta={theta} freq={freq:g} "
-              f"-> {rate:.4g} Hz/px")
+    def add(kind, ipd, theta, split="calib", **extra):
+        row = dict.fromkeys(FIELDS)
+        row.update(kind=kind, ipd_a=ipd, theta_on=theta, split=split, label="synthetic", **extra)
+        rows.append(row)
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(out[0].keys()))
+    levels = [7.7e-15 * lux for lux in (1, 5, 30, 300, 3000)]
+    for theta in (0.04, 0.06, 0.1):
+        for ipd in levels:
+            add("rate", ipd, theta, "holdout" if ipd == levels[2] else "calib")
+    for ipd in levels:
+        add("latency", ipd, 0.22, "holdout" if ipd == levels[2] else "calib", contrast=2.0)
+    for freq in (100.0, 1000.0):
+        add("freq", levels[3], 0.22, "holdout", freq_hz=freq, modulation=0.5)
+    return rows
+
+
+def cmd_synth(args):
+    params = load_params(args)
+    rng = np.random.default_rng(args.seed + 9999)
+    truth = dict(params)
+    for name in (parse_names(args.perturb) if args.perturb else []):
+        truth[name] *= 10.0 ** rng.uniform(-0.3, 0.3)
+        print(f"  {name}: {params[name]:.4g} -> {truth[name]:.4g}")
+    # Not the seed a fit uses: the noise must differ from the fitted model's.
+    args.seed += 1
+    rows = synthetic_design()
+    values, errors = make_simulation(args)(rows, truth)
+    kept = []
+    for row, value, error in zip(rows, values, errors):
+        if error > 0.05:
+            continue  # too few events: the "measurement" would be worse than stated
+        relative = 0.05
+        row["value"] = f"{value * (1 + relative * rng.standard_normal()):.6g}"
+        row["error"] = f"{value * relative:.6g}"
+        kept.append(row)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=FIELDS)
         writer.writeheader()
-        writer.writerows(out)
-    print(f"Saved {len(out)} synthetic observations to {out_path}")
-
-    # Sidecar with the generating parameters, so a later fit can be scored
-    # against the known truth (parameter recovery check).
-    truth_path = out_path.with_suffix(".truth.json")
-    truth_path.write_text(json.dumps(params, indent=2), encoding="utf-8")
-    print(f"Saved generating parameters to {truth_path}")
+        writer.writerows(kept)
+    out.with_suffix(".truth.json").write_text(json.dumps(truth, indent=2) + "\n",
+                                              encoding="utf-8")
+    print(f"Saved {len(kept)} observations with 5% error to {out}")
 
 
-def add_sim_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pixels", type=int, default=16)
-    parser.add_argument("--dt-us", type=float, default=1.0, dest="dt_us")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device", default="cuda")
-
-
-def main() -> None:
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", help="sensor_model.yaml with the starting parameters")
+    common.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                        help="override one starting parameter (repeatable)")
+    common.add_argument("--large-signal", choices=("lpv", "nonlinear"),
+                        help="default: the config's, else lpv")
+    common.add_argument("--pixels", type=int, default=2048, help="simulated pixels per row")
+    common.add_argument("--dt-us", type=float, default=5.0,
+                        help="time step; 5 us keeps noise rates within about 4%% of 1 us")
+    common.add_argument("--seed", type=int, default=0)
+    common.add_argument("--device", default="cuda")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("synth", help="generate synthetic observations from the model")
-    add_sim_flags(p)
-    p.add_argument("--perturb", action="store_true",
-                   help="perturb C/I parameters so a fit has something to recover")
+    p = sub.add_parser("synth", parents=[common], help="synthetic observations")
+    p.add_argument("--perturb", default="", help="parameters to change by up to a factor 2")
     p.add_argument("--out", default="output/calibration/synth_obs.csv")
     p.set_defaults(func=cmd_synth)
 
-    p = sub.add_parser("fit", help="fit free parameters to observations")
-    add_sim_flags(p)
+    p = sub.add_parser("sensitivity", parents=[common], help="what can be determined")
     p.add_argument("--observations", required=True)
-    p.add_argument("--free", default="Cpd,Cfb,Cpr,Csf,Ipr,Isf",
-                   help="comma-separated parameter names to fit")
-    p.add_argument("--refractory-us", type=float, default=None, dest="refractory_us",
-                   help="measured refractory period to fix (else model default)")
-    p.add_argument("--max-nfev", type=int, default=60, dest="max_nfev")
-    p.add_argument("--diff-step", type=float, default=0.02, dest="diff_step",
-                   help="finite-difference step in log10 units (event counts are "
-                        "integers; tiny steps give a zero Jacobian). Default 0.02 dex.")
-    p.add_argument("--out", default="output/calibration/fit_result.json")
-    for name in PARAM_NAMES:
-        p.add_argument(f"--initial-{name.lower()}", type=float, default=None,
-                       dest=f"initial_{name}",
-                       help=f"initial value for {name} (default: {DEFAULT_PARAMS[name]})")
-    p.set_defaults(func=cmd_fit)
-
-    p = sub.add_parser("sensitivity", help="identifiability check "
-                                            "(finite-difference Jacobian)")
-    add_sim_flags(p)
-    p.add_argument("--observations", required=True)
-    p.add_argument("--free", default="Cpd,Cfb,Cpr,Csf,Ipr,Isf")
-    p.add_argument("--out", default="output/calibration/sensitivity.csv")
+    p.add_argument("--free", default=",".join(FITTABLE))
     p.set_defaults(func=cmd_sensitivity)
 
-    p = sub.add_parser("predict", help="predict one observable for given parameters")
-    add_sim_flags(p)
-    p.add_argument("--kind", choices=("rate", "freq"), default="rate")
-    p.add_argument("--ipd-a", type=float, required=True, dest="ipd_a")
-    p.add_argument("--theta-on", type=float, required=True, dest="theta_on")
-    p.add_argument("--theta-off", type=float, default=None, dest="theta_off")
-    p.add_argument("--freq-hz", type=float, default=0.0, dest="freq_hz")
-    p.add_argument("--modulation", type=float, default=0.0)
-    p.add_argument("--params-json", default=None, dest="params_json",
-                   help="JSON file with parameter overrides")
+    p = sub.add_parser("fit", parents=[common], help="fit parameters")
+    p.add_argument("--observations", required=True)
+    p.add_argument("--free", default="Csf,Isf,Cfb",
+                   help="parameters to fit; choose them with 'sensitivity'")
+    p.add_argument("--max-nfev", type=int, default=12)
+    p.add_argument("--out", default="output/calibration/fit_result.json")
+    p.set_defaults(func=cmd_fit)
+
+    p = sub.add_parser("predict", parents=[common], help="compare model and observations")
+    p.add_argument("--observations", required=True)
     p.set_defaults(func=cmd_predict)
 
-    args = parser.parse_args()
-    args.func(args)
+    args = parser.parse_args(argv)
+    return args.func(args)
 
 
 if __name__ == "__main__":

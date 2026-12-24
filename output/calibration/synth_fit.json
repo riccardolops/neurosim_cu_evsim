@@ -1,125 +1,350 @@
 {
-  "free_parameters": {
-    "Cpd": {
-      "initial": 7.154e-14,
-      "fitted": 9.532634028537144e-14
-    },
-    "Cfb": {
-      "initial": 8.7e-16,
-      "fitted": 6.966996782922935e-16
-    },
-    "Cpr": {
-      "initial": 2.372e-14,
-      "fitted": 8.512961873692905e-15
-    },
+  "observations": "output/calibration/synth_obs.csv",
+  "large_signal": "lpv",
+  "free": {
     "Csf": {
       "initial": 5.81e-13,
-      "fitted": 7.686227555131876e-13
-    },
-    "Ipr": {
-      "initial": 3e-09,
-      "fitted": 1.769724996448289e-09
+      "fitted": 7.982463662979205e-13,
+      "sigma_dex": 0.06648591812950556
     },
     "Isf": {
-      "initial": 1e-11,
-      "fitted": 8.66522299849965e-12
+      "initial": 1e-10,
+      "fitted": 1.215686178813503e-10,
+      "sigma_dex": 0.07115316971194385
+    },
+    "Cfb": {
+      "initial": 1e-15,
+      "fitted": 8.026129067098894e-16,
+      "sigma_dex": 0.02071068701266039
     }
   },
-  "fixed_parameters": {
+  "fixed": {
+    "Cpd": 7.154e-14,
+    "Cpr": 2.372e-14,
+    "Ipr": 3e-09,
     "kappa_fb": 0.7,
     "kappa_sf": 0.7,
     "VA": 3.0,
     "UT": 0.0258,
     "dark_current": 1e-15,
-    "refractory_us": 100.0
+    "Ileak": 2.9e-16,
+    "leak_photo_ratio": 0.0,
+    "refractory_us": 100.0,
+    "current_scale": 1.0
   },
-  "cost": 4.026070203669879,
-  "calib_rms_log10": 1.0725230871534226,
-  "calib_rows": [
+  "chi2": 6.018833373539225,
+  "dof": 13,
+  "converged": true,
+  "rows": [
     {
-      "label": "E_sweep_2.5sig",
       "kind": "rate",
-      "ipd_a": 1e-13,
-      "theta_on": 0.05487656442999837,
-      "freq_hz": 0.0,
-      "measured_hz": 17.0833,
-      "predicted_hz": 21.25,
-      "residual_sigma": 1.0585963299842107
+      "ipd_a": 7.7e-15,
+      "theta_on": 0.04,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 807.983,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 38.6508,
+      "residual_sigma": -0.8365278192724441
     },
     {
-      "label": "E_sweep_2.5sig",
       "kind": "rate",
-      "ipd_a": 1e-12,
-      "theta_on": 0.022971775881871628,
-      "freq_hz": 0.0,
-      "measured_hz": 58.3333,
-      "predicted_hz": 56.66666666666667,
-      "residual_sigma": -0.21549172092893168
+      "ipd_a": 3.85e-14,
+      "theta_on": 0.04,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 1007.63,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 52.369,
+      "residual_sigma": 0.41872208597917904
     },
     {
-      "label": "E_sweep_3.5sig",
       "kind": "rate",
-      "ipd_a": 1e-12,
-      "theta_on": 0.03216048623462028,
-      "freq_hz": 0.0,
-      "measured_hz": 4.58333,
-      "predicted_hz": 2.916666666666667,
-      "residual_sigma": -1.2858335933269684
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.04,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 1105.11,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 56.0229,
+      "residual_sigma": 0.09333450056981434
     },
     {
-      "label": "E_sweep_2.5sig",
       "kind": "rate",
-      "ipd_a": 1e-11,
-      "theta_on": 0.009976781782820347,
-      "freq_hz": 0.0,
-      "measured_hz": 82.5,
-      "predicted_hz": 73.75,
-      "residual_sigma": -0.9260771499214281
+      "ipd_a": 2.31e-11,
+      "theta_on": 0.04,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 4.60102,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 0.236877,
+      "residual_sigma": 0.7308504556310892
     },
     {
-      "label": "E_sweep_3.5sig",
       "kind": "rate",
-      "ipd_a": 1e-11,
-      "theta_on": 0.013967494495948484,
-      "freq_hz": 0.0,
-      "measured_hz": 8.33333,
-      "predicted_hz": 5.416666666666667,
-      "residual_sigma": -1.5744554375007958
+      "ipd_a": 7.7e-15,
+      "theta_on": 0.06,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 239.41,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 11.8757,
+      "residual_sigma": -0.36846253142211716
     },
     {
-      "label": "E_sweep_2.5sig",
       "kind": "rate",
-      "ipd_a": 1e-10,
-      "theta_on": 0.007321791829154162,
-      "freq_hz": 0.0,
-      "measured_hz": 95.8333,
-      "predicted_hz": 92.91666666666667,
-      "residual_sigma": -0.2665842815153575
+      "ipd_a": 3.85e-14,
+      "theta_on": 0.06,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 425.764,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 22.0148,
+      "residual_sigma": 0.3104962708356527
     },
     {
-      "label": "E_sweep_3.5sig",
       "kind": "rate",
-      "ipd_a": 1e-10,
-      "theta_on": 0.010250508560815825,
-      "freq_hz": 0.0,
-      "measured_hz": 1.25,
-      "predicted_hz": 2.916666666666667,
-      "residual_sigma": 1.3505974657658681
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.06,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 212.104,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 11.6671,
+      "residual_sigma": 1.13303738089134
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-11,
+      "theta_on": 0.06,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 1.09358,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 0.0562744,
+      "residual_sigma": -0.95770420552677
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 7.7e-15,
+      "theta_on": 0.1,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 42.239,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 2.30627,
+      "residual_sigma": 0.9338792582412702
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 3.85e-14,
+      "theta_on": 0.1,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 117.435,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 5.77991,
+      "residual_sigma": -0.6544260078786103
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.1,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 7.38783,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 0.37085,
+      "residual_sigma": 0.007914150312514202
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-11,
+      "theta_on": 0.1,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 0.665893,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 0.0328369,
+      "residual_sigma": 0.7328880974373732
+    },
+    {
+      "kind": "latency",
+      "ipd_a": 7.7e-15,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": 2.0,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 1966.61,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 99.55,
+      "residual_sigma": -0.1600797140591592
+    },
+    {
+      "kind": "latency",
+      "ipd_a": 3.85e-14,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": 2.0,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 578.617,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 29.8,
+      "residual_sigma": 0.45274406488661756
+    },
+    {
+      "kind": "latency",
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": 2.0,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 72.0719,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 3.55,
+      "residual_sigma": -0.23615161962854367
+    },
+    {
+      "kind": "latency",
+      "ipd_a": 2.31e-11,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": 2.0,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 41.761,
+      "split": "calib",
+      "label": "synthetic",
+      "error": 2.05,
+      "residual_sigma": -0.20920635458588574
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-13,
+      "theta_on": 0.04,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 1565.82,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 77.4615,
+      "residual_sigma": -0.25258688342723573
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-13,
+      "theta_on": 0.06,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 779.039,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 38.5384,
+      "residual_sigma": -0.2061502938281872
+    },
+    {
+      "kind": "rate",
+      "ipd_a": 2.31e-13,
+      "theta_on": 0.1,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 208.96,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 10.1263,
+      "residual_sigma": -0.47542353773018176
+    },
+    {
+      "kind": "latency",
+      "ipd_a": 2.31e-13,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": 2.0,
+      "freq_hz": null,
+      "modulation": null,
+      "value": 189.525,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 10.3,
+      "residual_sigma": 1.5906554205570644
+    },
+    {
+      "kind": "freq",
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": 100.0,
+      "modulation": 0.5,
+      "value": 708.22,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 37.7018,
+      "residual_sigma": 0.9188490399732692
+    },
+    {
+      "kind": "freq",
+      "ipd_a": 2.31e-12,
+      "theta_on": 0.22,
+      "theta_off": null,
+      "contrast": null,
+      "freq_hz": 1000.0,
+      "modulation": 0.5,
+      "value": 2917.85,
+      "split": "holdout",
+      "label": "synthetic",
+      "error": 145.271,
+      "residual_sigma": -0.17184427858289014
     }
   ],
-  "holdout_rms_log10": 0.4967567758384826,
-  "holdout_rows": [
-    {
-      "label": "f_resp",
-      "measured_hz": 5030.0,
-      "predicted_hz": 4750.0,
-      "residual_sigma": -0.7025201695915135
-    },
-    {
-      "label": "f_resp",
-      "measured_hz": 4000.0,
-      "predicted_hz": 4000.0,
-      "residual_sigma": 0.0
-    }
-  ]
+  "holdout_rms_sigma": 0.7891265528884723,
+  "problems": []
 }

@@ -1,0 +1,17 @@
+{
+  "Cpd": 7.154e-14,
+  "Cfb": 8.000017018043509e-16,
+  "Cpr": 2.372e-14,
+  "Csf": 7.817357732367367e-13,
+  "Ipr": 3e-09,
+  "Isf": 1.195864957379488e-10,
+  "kappa_fb": 0.7,
+  "kappa_sf": 0.7,
+  "VA": 3.0,
+  "UT": 0.0258,
+  "dark_current": 1e-15,
+  "Ileak": 2.9e-16,
+  "leak_photo_ratio": 0.0,
+  "refractory_us": 100.0,
+  "current_scale": 1.0
+}
