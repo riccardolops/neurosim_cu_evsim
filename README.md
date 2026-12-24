@@ -194,12 +194,19 @@ Samples define a **linear current trajectory between timestamps**. Internal subs
 
 `add_noise=True` enables resolved photodiode, photoreceptor and source-follower
 noise with the paper's one-sided 4qI PSD convention. `stochastic_events=True`
-advances a runtime OU noise process, runs independent ON/OFF Bernoulli trials
-at each substep using a tied-down Wiener-bridge crossing approximation, and
-samples crossing times by inverting a local-drift first-passage CDF. The bridge
-and local-drift approximations are not an exact finite-step OU barrier solution.
+advances a runtime OU noise process in substeps of at most 0.2 time constants
+and samples ON/OFF crossings between their endpoints from the OU-bridge
+probability, with inverse-Gaussian crossing times. Event rates match exact OU
+first-passage theory within about 10%, but one OU pole overestimates the full
+circuit's rate by up to about 3x at intermediate currents.
 This is a separate path; compare it with resolved noise and do not treat
 agreement as real-device calibration.
+
+**Large signals.** `large_signal='lpv'` (default) is the paper's model. It drives the linearized circuit with `Ipd*ln(Ipd/base)`, which injects up to `ln(I1/I0)` times the real charge during a pulse shorter than the pixel time constant. `large_signal='nonlinear'` integrates the exponential feedback transistor (implicit step, Newton): same equilibrium, charge conserved, closer to a SPICE pixel for short pulses, 1.4-2.6x slower. Use `lpv` to reproduce the paper and for small or slow signals.
+
+**Bias currents.** `Ipr` and `Isf` set bandwidth and noise. `Ion`, `Ioff`, `Idiff` set the thresholds: `theta_on = k*ln(Ion/Idiff)`, `theta_off = k*ln(Idiff/Ioff)`, `k = kappa_fb/(cap_ratio*kappa_p*kappa_sf*L)`. `Irefr` sets the dead time `refractory_charge/Irefr`. They replace `contrast_threshold(_off)` and `refractory_us`; passing both raises `ValueError`. `cap_ratio`, `kappa_p` and `refractory_charge` are assumptions to be fitted per sensor.
+
+**Leak.** The reset switch leaks `Ileak + leak_photo_ratio*Ipd` (A), which drifts the pixel towards ON and yields periodic ON events; `leak_event_rate_hz(photocurrent)` gives the noise-free rate. Off by default.
 
 To compare background-noise event rates with Fig. 6, run `python scripts/graca_background_sweep.py`. It simulates pixels at constant photocurrent (`--pixels N`, default 1) with separate Philox random subsequences, sweeps threshold in units of stationary Vsf-noise standard deviation and sweeps `dt_us` with stochastic event optimization off/on. `--noise-process ou` uses OU noise for both optimized and endpoint-only detection, matching the paper's process; the default `circuit` instead resolves the three physical shot-noise sources and is not the same benchmark process. Both paths keep `add_noise=True`; use `--stochastic-modes off` or `on` to select a detection path. Each configured frame interval is checked to be an exact integer multiple of every swept timestep, including the kernel's binary64 `ceil` calculation; incompatible values are rejected. The CSV includes aggregate counts, noise model and rates normalized per pixel and relative to the modeled cutoff frequency. Increase `--pixels`, `--measure-frames` and/or `--repeats` for better statistics at high thresholds. Noise states start at zero, so include a stochastic warm-up before measurement.
 

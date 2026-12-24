@@ -55,6 +55,56 @@ GRACA_HD void signal_step(const Circuit& c, const OperatingPoint& p, double dt,
     node_step(c, p, dt, -0.5 * dt * (target_old + target_new) / p.zmdc,
               0.0, vpd, vpr);
 }
+// Current (A) the feedback transistor supplies in weak inversion. Node voltages
+// are deviations from the operating point where it supplies `base`.
+GRACA_HD double feedback_current(const Circuit& c, double base, double vpd,
+                                 double vpr) {
+    return base * exp((c.kfb * vpr - vpd) / c.ut);
+}
+// Large-signal photoreceptor step with the exponential feedback transistor:
+//   C d[vpd,vpr]/dt = [Ifb(vpr,vpd) - Ipd(t), -gm_amp*vpd - vpr/Rout].
+// signal_step above drives the frozen linear circuit with Ipd*ln(Ipd/base), so
+// for a pulse shorter than the photoreceptor time constant it moves up to
+// ln(Ipd/base) times more charge than the photocurrent carries. This step
+// conserves charge at Vpd. Both have the same equilibrium. The amplifier stays
+// linear (Vpd moves by a few mV only). Implicit theta method + damped Newton.
+GRACA_HD void nonlinear_signal_step(const Circuit& c, double base, double dt,
+                                    double ipd_old, double ipd_new,
+                                    double& vpd, double& vpr) {
+    const double ga = c.kfb * c.ipr / c.ut;
+    const double gout = 2.0 * c.ipr / c.va;
+    const double c00 = c.cpd + c.cfb, c11 = c.cpr + c.cfb;
+    const double ifb_old = feedback_current(c, base, vpd, vpr);
+    // Trapezoidal while the pole is resolved, backward Euler (no ringing) when
+    // it is much faster than the step.
+    const double pole = fmax(ifb_old, ipd_new) / c.ut * (1.0 + c.kfb * ga / gout)
+                      / (c.cpd + (1.0 + ga / gout) * c.cfb);
+    const double theta = dt * pole > 2.0 ? 1.0 : 0.5;
+    const double old0 = (1.0 - theta) * (ifb_old - ipd_old);
+    const double old1 = -(1.0 - theta) * (ga * vpd + gout * vpr);
+    double d0 = 0.0, d1 = 0.0;
+    for (int i = 0; i < 100; ++i) {
+        const double ifb = feedback_current(c, base, vpd + d0, vpr + d1);
+        const double r0 = c00 * d0 - c.cfb * d1
+                        - dt * (old0 + theta * (ifb - ipd_new));
+        const double r1 = c11 * d1 - c.cfb * d0
+                        - dt * (old1 - theta * (ga * (vpd + d0) + gout * (vpr + d1)));
+        const double a = c00 + theta * dt * ifb / c.ut;
+        const double b = -c.cfb - theta * dt * c.kfb * ifb / c.ut;
+        const double d = -c.cfb + theta * dt * ga;
+        const double e = c11 + theta * dt * gout;
+        const double determinant = a * e - b * d;
+        double s0 = -(r0 * e - b * r1) / determinant;
+        double s1 = -(a * r1 - d * r0) / determinant;
+        const double exponent = fabs(c.kfb * s1 - s0) / c.ut;
+        if (exponent > 2.0) { s0 *= 2.0 / exponent; s1 *= 2.0 / exponent; }
+        d0 += s0; d1 += s1;
+        // Quadratic convergence: the error left after this update is ~1e-12.
+        if (exponent < 1e-6 && fabs(s1) < 1e-8) break;
+    }
+    vpd += d0;
+    vpr += d1;
+}
 GRACA_HD double sf_step(const Circuit& c, double dt, double in_old,
                        double in_new, double out_old, double noise_charge = 0.0) {
     const double gs = c.isf / c.ut;
@@ -67,13 +117,15 @@ GRACA_HD double sf_step(const Circuit& c, double dt, double in_old,
 // delayed by at most one substep. Endpoint events are similarly quantized.
 GRACA_HD int detect_step(double vsf, double step_us, double threshold_on,
                          double threshold_off, double refractory_us,
-                         double& reference, double& since_event_us) {
+                         double& reference, double& since_event_us,
+                         double leak_step = 0.0) {
     if (since_event_us < refractory_us) {
         since_event_us += step_us;
         reference = vsf;
         return -1;
     }
     since_event_us += step_us;
+    reference -= leak_step;  // reset-switch leak drifts the pixel towards ON
     const double difference = vsf - reference;
     const int polarity = difference >= threshold_on ? 1 :
                          (difference <= -threshold_off ? 0 : -1);
@@ -90,8 +142,9 @@ GRACA_HD int detect_step(double vsf, double step_us, double threshold_on,
 //  efficient DVS pixel model").
 //
 // Replaces time-resolved shot noise with a single OU process for Vsf noise.
-// Runtime bridge probabilities and first-passage sampling detect crossings
-// between timesteps; accuracy depends on the OU fit and bridge approximation.
+// Tied-down (bridge) probabilities detect crossings between timesteps. Accuracy
+// of the event rate against the FULL circuit depends on the single-pole
+// assumption: it needs one dominant pole between the photoreceptor and the SF.
 // ---------------------------------------------------------------------------
 
 struct OUParams {
@@ -188,20 +241,6 @@ GRACA_HD OUParams derive_ou_params(const Circuit& c, double ipd) {
     return OUParams{tau, sigma, 0.0};
 }
 
-// Normal CDF using erf
-GRACA_HD double norm_cdf(double x) {
-    return 0.5 * erfc(-x * 0.70710678118654752);  // 1/sqrt(2)
-}
-
-GRACA_HD double log_norm_cdf(double x) {
-    if (x >= -8.0) return log(norm_cdf(x));
-    const double inv_x2 = 1.0 / (x * x);
-    const double series = 1.0 - inv_x2 + 3.0 * inv_x2 * inv_x2
-                        - 15.0 * inv_x2 * inv_x2 * inv_x2
-                        + 105.0 * inv_x2 * inv_x2 * inv_x2 * inv_x2;
-    return -0.5 * x * x - log(-x) - 0.91893853320467274 + log(series);
-}
-
 GRACA_HD double ou_transition_variance(const OUParams& p, double dt) {
     return 0.5 * p.sigma * p.sigma * p.tau
          * (-expm1(-2.0 * dt / p.tau));
@@ -215,71 +254,48 @@ GRACA_HD double ou_step(double u_prev, const OUParams& p, double dt,
     return mean + z * sqrt(ou_transition_variance(p, dt));
 }
 
-// Giraudo's tied-down Wiener approximation, using the exact OU transition
-// variance over this step. The drift cancels when conditioning on both ends.
-GRACA_HD double ou_bridge_crossing_prob(double x_prev, double x_curr,
-                                        double barrier, double dt,
+// Largest noise-only step, in units of tau, over which the bridge below is
+// used. The bridge replaces the curved barrier (see next comment) by its chord,
+// so its error grows with dt/tau: about 4-8% in event rate at 0.25 tau and a
+// factor of several at pi*tau (= 0.5/fc). Longer circuit steps subdivide only
+// the noise; the circuit itself is not re-integrated.
+constexpr double ou_max_bridge_step = 0.2;
+
+// P(barrier touched inside a step | both end values), for an OU process.
+// d0, d1: signed distances (V) from the process to the barrier at the start and
+// end of the step; they may use different barrier values, so a moving signal is
+// handled. W(v) = e^{s/tau} U(s), v = e^{2s/tau}-1, turns the OU process into
+// Brownian motion; for a barrier linear in v the tied-down result is exact:
+// exp(-2 d0 d1 e^{dt/tau} / (V (e^{2dt/tau}-1))) = exp(-d0 d1/(V sinh(dt/tau))).
+// It tends to the Brownian-bridge formula exp(-2 d0 d1/(sigma^2 dt)) for dt->0.
+GRACA_HD double ou_bridge_crossing_prob(double d0, double d1, double dt,
                                         const OUParams& p) {
-    if (x_prev >= barrier || x_curr >= barrier) return 1.0;
+    if (d0 <= 0.0 || d1 <= 0.0) return 1.0;
     if (dt <= 0.0 || p.tau <= 0.0 || p.sigma <= 0.0) return 0.0;
-    const double variance = ou_transition_variance(p, dt);
-    if (variance <= 0.0) return 0.0;
-    const double d0 = barrier - x_prev;
-    const double d1 = barrier - x_curr;
-    return exp(-2.0 * d0 * d1 / variance);
+    const double stationary_variance = 0.5 * p.sigma * p.sigma * p.tau;
+    return exp(-d0 * d1 / (stationary_variance * sinh(dt / p.tau)));
 }
 
-GRACA_HD double ou_bridge_crossing_prob_lower(double x_prev, double x_curr,
-                                              double barrier, double dt,
-                                              const OUParams& p) {
-    return ou_bridge_crossing_prob(-x_prev, -x_curr, -barrier, dt, p);
-}
-
-// First-passage CDF for Brownian motion with the OU drift frozen at its
-// starting value. This runtime approximation avoids a discretized FPT table.
-GRACA_HD double ou_fpt_cdf(double t, double x, double barrier,
-                           const OUParams& p) {
-    if (t <= 0.0) return 0.0;
-    const double distance = barrier - x;
-    if (distance <= 0.0) return 1.0;
-    if (p.sigma <= 0.0 || p.tau <= 0.0) return 0.0;
-
-    const double drift = (p.theta - x) / p.tau;
-    const double sigma_sqrt_t = p.sigma * sqrt(t);
-    const double first = (drift * t - distance) / sigma_sqrt_t;
-    const double second = (-drift * t - distance) / sigma_sqrt_t;
-    const double exponent = 2.0 * drift * distance / (p.sigma * p.sigma);
-    const double log_second = exponent + log_norm_cdf(second);
-    const double second_term = log_second < -745.0 ? 0.0 : exp(log_second);
-    const double probability = norm_cdf(first) + second_term;
-    return max(0.0, min(1.0, probability));
-}
-
-// Invert the local OU first-passage distribution conditioned on passage
-// within dt.
-GRACA_HD double sample_fpt_time(double x, double barrier, double dt,
-                                const OUParams& p, double u) {
-    if (x >= barrier) return 0.0;
-    const double f_dt = ou_fpt_cdf(dt, x, barrier, p);
-    if (f_dt <= 0.0) return dt;
-    const double target = u * f_dt;
-    double lo = 0.0;
-    double hi = dt;
-    for (int i = 0; i < 48; ++i) {
-        const double mid = 0.5 * (lo + hi);
-        if (ou_fpt_cdf(mid, x, barrier, p) < target) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return 0.5 * (lo + hi);
-}
-
-GRACA_HD double sample_fpt_time_lower(double x, double barrier, double dt,
-                                       const OUParams& p, double u) {
-    const OUParams reflected{p.tau, p.sigma, -p.theta};
-    return sample_fpt_time(-x, -barrier, dt, reflected, u);
+// First crossing time (s, within dt) given that the barrier is crossed and given
+// both end values. For the Brownian bridge above, y = v/(v_end - v) follows an
+// inverse Gaussian law; it is drawn with the Michael-Schucany-Haas transform
+// from one standard normal z and one uniform u.
+GRACA_HD double sample_bridge_crossing_time(double d0, double d1, double dt,
+                                            const OUParams& p, double z,
+                                            double u) {
+    if (d0 <= 0.0 || dt <= 0.0) return 0.0;
+    const double stationary_variance = 0.5 * p.sigma * p.sigma * p.tau;
+    if (stationary_variance <= 0.0) return dt;
+    const double v_end = expm1(2.0 * dt / p.tau);
+    double end = fabs(d1) * exp(dt / p.tau);
+    if (end < 1e-12 * d0) end = 1e-12 * d0;
+    const double mean = d0 / end;
+    const double shape = d0 * d0 / (stationary_variance * v_end);
+    const double w = 0.5 * mean * z * z / shape;
+    const double root = 1.0 / (1.0 + w + sqrt(w * (2.0 + w)));
+    const double y = u * (1.0 + root) <= 1.0 ? mean * root : mean / root;
+    const double time = 0.5 * p.tau * log1p(v_end * (y / (1.0 + y)));
+    return time < dt ? time : dt;
 }
 } // namespace graca
 #undef GRACA_HD

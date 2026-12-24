@@ -1,9 +1,14 @@
 """Reproduce Fig. 6A of Graca & Delbruck (2025) with the CUDA Graca kernel.
 
 Runs three simulation series matching the paper's conditions:
-  orange: dt·fc ≈ 1e-5  (resolved shot noise, stochastic_events=off)
+  orange: dt·fc ≈ 1e-5  (OU noise, stochastic_events=off — endpoint only)
   green:  dt·fc ≈ 0.5   (OU noise, stochastic_events=off — endpoint only)
   blue:   dt·fc ≈ 0.5   (OU noise, stochastic_events=on  — OU/FPT)
+
+The paper's figure is for first-order low-passed white noise and zero refractory
+period (thesis sec. 2.2.4). In units of sigma and fc that process has NO free
+parameter: capacitances and bias currents cannot change these curves. The exact
+rate (black line) follows from the mean exit times of the OU process.
 
 Uses many independent pixels and long measurement windows to reduce
 Monte Carlo variance for rare events at high thresholds.
@@ -24,6 +29,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 
 
@@ -87,6 +93,30 @@ def stationary_vsf_sigma(
     return math.sqrt(variance_vsf), tau
 
 
+def exact_ou_event_rate(threshold_sigma, points=20001):
+    """Exact ON+OFF rate / fc for OU noise, zero refractory, thresholds >= 3 sigma.
+
+    The reference alternates between the mean and one threshold away from it, so
+    the mean time per event is the average of the exit times from (-h, h)
+    starting at 0 and from (0, 2h) starting at h. Two successive events of the
+    same polarity away from the mean are neglected (they are rare for h >= 3).
+    """
+    def mean_exit_time(low, high):
+        y = np.linspace(low, high, points)      # start point = midpoint
+        dy, mid = y[1] - y[0], points // 2
+        def cumulative(f):
+            return np.concatenate(([0.0], np.cumsum(0.5 * (f[1:] + f[:-1])) * dy))
+        scale = cumulative(np.exp(0.5 * y**2))
+        speed = np.exp(-0.5 * y**2)
+        up = scale[mid] / scale[-1]
+        above = cumulative((scale[-1] - scale) * speed)
+        below = cumulative(scale * speed)
+        return up * (above[-1] - above[mid]) + (1.0 - up) * below[mid]
+
+    h = threshold_sigma
+    return 2.0 * math.pi * 2.0 / (mean_exit_time(-h, h) + mean_exit_time(0.0, 2.0 * h))
+
+
 def exact_step_count(frame_us, dt_us):
     dt_fraction = Fraction(str(dt_us))
     step_fraction = Fraction(frame_us, 1) / dt_fraction
@@ -137,7 +167,7 @@ def run_sweep(
         contrast_threshold = threshold_v / threshold_gain
         max_events = event_buffer_capacity(pixels, frame_us, n_steps, refractory_us)
         # Clamp buffer to avoid OOM on small GPU
-        max_events = min(max_events, 2**24)
+        max_events = min(max_events, 2**22)
 
         sim = GracaDVSSimulator(
             width=pixels,
@@ -227,7 +257,8 @@ def main():
     parser.add_argument("--photocurrent-a", type=float, default=1e-13,
                         help="optical photocurrent (A); paper uses 100 fA + 1 fA dark = 101 fA total")
     parser.add_argument("--dark-current-a", type=float, default=1e-15)
-    parser.add_argument("--refractory-us", type=float, default=100.0)
+    parser.add_argument("--refractory-us", type=float, default=0.0,
+                        help="paper Fig. 6 / thesis Fig. 2.15 use zero")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--reference-csv", type=Path,
                         default=Path("output/fig6_panel_a_extracted.csv"))
@@ -289,7 +320,7 @@ def main():
 
     # --- Series 1: Fine timestep (orange in the paper) ---
     if not args.skip_fine:
-        print("=== Series 1: dt·fc ≈ 1e-5 (resolved shot noise) ===")
+        print("=== Series 1: dt·fc ≈ 1e-5 (OU, endpoint only) ===")
         results_fine = run_sweep(
             thresholds_sigma=thresholds,
             dt_us=dt_fine,
@@ -297,7 +328,7 @@ def main():
             warmup_frames=args.warmup_frames,
             measure_frames=args.measure_frames_fine,
             pixels=args.pixels,
-            ou_noise=False,
+            ou_noise=True,
             stochastic_events=False,
             photocurrent_a=args.photocurrent_a,
             dark_current_a=args.dark_current_a,
@@ -306,7 +337,7 @@ def main():
             sigma_v=sigma_v, tau_s=tau_s, fc_hz=fc_hz,
             threshold_gain=threshold_gain,
             device=device,
-            label="fine/circuit",
+            label="fine/OU-endpoint",
         )
         all_results.extend(results_fine)
 
@@ -319,7 +350,7 @@ def main():
         warmup_frames=args.warmup_frames,
         measure_frames=args.measure_frames_coarse,
         pixels=args.pixels,
-        ou_noise=False,
+        ou_noise=True,
         stochastic_events=False,
         photocurrent_a=args.photocurrent_a,
         dark_current_a=args.dark_current_a,
@@ -382,10 +413,13 @@ def main():
                 "s--", color="tab:green", markersize=7, alpha=0.7,
                 label="Paper Fig. 6A — dt·fc ≈ 0.5, no OU/FPT")
 
+    ax.plot(thresholds, [exact_ou_event_rate(t) for t in thresholds],
+            "k-", linewidth=1, label="Exact OU rate (no free parameters)")
+
     # Simulation results
     zero_floor = 1e-8
     for results, color, label_suffix in [
-        (results_fine if not args.skip_fine else [], "tab:orange", "dt·fc ≈ 1e-5, circuit noise"),
+        (results_fine if not args.skip_fine else [], "tab:orange", "dt·fc ≈ 1e-5, no OU/FPT"),
         (results_green, "tab:green", "dt·fc ≈ 0.5, no OU/FPT"),
         (results_blue, "tab:blue", "dt·fc ≈ 0.5, OU+FPT"),
     ]:

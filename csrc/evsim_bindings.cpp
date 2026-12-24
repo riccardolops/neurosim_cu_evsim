@@ -77,6 +77,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("kappa_fb"), py::arg("kappa_sf"), py::arg("VA"), py::arg("UT"),
         py::arg("full_well_saturation_threshold"), py::arg("dark_current"),
         py::arg("thr_on"), py::arg("thr_off"), py::arg("refractory_us"),
+        py::arg("nonlinear"), py::arg("leak_dark"), py::arg("leak_photo"),
         py::arg("add_noise"),
         py::arg("stochastic_events"),
         py::arg("ou_noise"),

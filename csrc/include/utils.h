@@ -99,6 +99,7 @@ evsim_graca(
     double kappa_fb, double kappa_sf, double VA, double UT,
     double full_well_saturation_threshold, double dark_current,
     double thr_on, double thr_off, double refractory_us,
+    int64_t nonlinear, double leak_dark, double leak_photo,
     int64_t add_noise,
     int64_t stochastic_events,
     int64_t ou_noise,
