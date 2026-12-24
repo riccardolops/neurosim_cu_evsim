@@ -1,5 +1,7 @@
 import unittest
 
+import pytest
+
 from scripts.graca_background_sweep import (
     event_buffer_capacity,
     event_rate_hz_per_pixel,
@@ -56,3 +58,24 @@ class ExactStepCountTests(unittest.TestCase):
                 actual_sigma, tau = stationary_vsf_sigma(current_a)
                 self.assertAlmostEqual(actual_sigma, sigma_v, delta=1e-10)
                 self.assertGreater(tau, 0)
+
+
+def test_once_per_step_detector_matches_gaussian_theory():
+    """Independent samples: each excursion gives one event out and one back.
+
+    Per step the rate is 4*Q(h), i.e. 8*Q(h) per 1/fc at dt*fc = 0.5, which is
+    the "without optimization" curve of Fig. 6A.
+    """
+    import math
+    import torch
+    from scripts.reproduce_fig6a import step_reference
+
+    generator = torch.Generator().manual_seed(0)
+    reference = torch.zeros(200000, dtype=torch.float64)
+    threshold, steps, events = 3.0, 200, 0
+    for _ in range(steps):
+        sample = torch.randn(reference.shape, generator=generator, dtype=torch.float64)
+        fired, reference = step_reference(sample, reference, threshold)
+        events += fired.sum().item()
+    tail = 0.5 * math.erfc(threshold / math.sqrt(2))
+    assert events / (steps * reference.numel()) == pytest.approx(4 * tail, rel=0.02)

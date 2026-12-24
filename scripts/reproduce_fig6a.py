@@ -2,13 +2,21 @@
 
 Runs three simulation series matching the paper's conditions:
   orange: dt·fc ≈ 1e-5  (OU noise, stochastic_events=off — endpoint only)
-  green:  dt·fc ≈ 0.5   (OU noise, stochastic_events=off — endpoint only)
+  green:  dt·fc ≈ 0.5   (circuit shot noise, threshold checked once per step)
   blue:   dt·fc ≈ 0.5   (OU noise, stochastic_events=on  — OU/FPT)
 
 The paper's figure is for first-order low-passed white noise and zero refractory
 period (thesis sec. 2.2.4). In units of sigma and fc that process has NO free
 parameter: capacitances and bias currents cannot change these curves. The exact
 rate (black line) follows from the mean exit times of the OU process.
+
+The green series does not use the kernel's detector. After an event the kernel
+stores the sampled voltage as the new reference, like the reset of a real pixel.
+With dt·fc ≈ 0.5 that sample is far past the threshold, and the event rate
+becomes higher and depends on the run length. The paper does not state its rule,
+but moving the reference by exactly one threshold reproduces its points, so this
+series applies that rule to the kernel's voltage. The rules agree for small
+steps and for first-passage events, where the signal is at the threshold.
 
 Uses many independent pixels and long measurement windows to reduce
 Monte Carlo variance for rare events at high thresholds.
@@ -211,6 +219,7 @@ def run_sweep(
             "pixels": pixels,
             "ou_noise": ou_noise,
             "stochastic_events": stochastic_events,
+            "reference_rule": "sampled",
             "warmup_frames": warmup_frames,
             "measure_frames": measure_frames,
             "total_events": total_events,
@@ -224,6 +233,66 @@ def run_sweep(
             f"rate/fc={rate_fc:.4e}  ({elapsed_wall:.1f}s wall)"
         )
 
+    return results
+
+
+def step_reference(voltage, reference, threshold):
+    """Check the threshold once; move the reference by one threshold per event.
+
+    Returns the event mask and the new reference.
+    """
+    difference = voltage - reference
+    events = difference.abs() >= threshold
+    return events, reference + threshold * torch.sign(difference) * events
+
+
+def run_endpoint_sweep(
+    *, thresholds_sigma, dt_us, warmup_steps, measure_steps, pixels,
+    photocurrent_a, dark_current_a, seed, sigma_v, fc_hz, threshold_gain, device,
+):
+    """Series without OU/FPT: all thresholds share one circuit-noise simulation."""
+    from neurosim_cu_esim import GracaDVSSimulator
+    from neurosim_cu_esim.graca import S_VSF
+
+    optical_current = torch.full(
+        (1, pixels), photocurrent_a, dtype=torch.float64, device=device)
+    sim = GracaDVSSimulator(
+        width=pixels, height=1, dark_current=dark_current_a,
+        contrast_threshold=1e3,  # kernel events off: detection happens here
+        refractory_us=0.0, dt_us=dt_us, add_noise=True,
+        ou_noise=False, stochastic_events=False,
+        max_events=1, seed=seed, device=device,
+    )
+    sim(optical_current, 0)
+    references = [torch.zeros(pixels, dtype=torch.float64, device=device)
+                  for _ in thresholds_sigma]
+    counts = [torch.zeros((), dtype=torch.int64, device=device) for _ in thresholds_sigma]
+    for step in range(1, warmup_steps + measure_steps + 1):
+        sim(optical_current, step * int(dt_us))
+        voltage = sim.state[S_VSF].flatten() / sigma_v
+        for i, threshold in enumerate(thresholds_sigma):
+            events, references[i] = step_reference(voltage, references[i], threshold)
+            if step > warmup_steps:
+                counts[i] += events.sum()
+
+    pixel_seconds = measure_steps * dt_us * 1e-6 * pixels
+    results = []
+    for threshold, count in zip(thresholds_sigma, counts):
+        rate_hz = count.item() / pixel_seconds
+        results.append({
+            "threshold_sigma": threshold,
+            "threshold_v": threshold * sigma_v,
+            "contrast_threshold": threshold * sigma_v / threshold_gain,
+            "dt_us": dt_us, "dt_over_fc": dt_us * 1e-6 * fc_hz,
+            "frame_us": int(dt_us), "substeps": 1, "pixels": pixels,
+            "ou_noise": False, "stochastic_events": False,
+            "reference_rule": "threshold_step",
+            "warmup_frames": warmup_steps, "measure_frames": measure_steps,
+            "total_events": count.item(), "rate_hz": rate_hz,
+            "rate_fc": rate_hz / fc_hz, "pixel_seconds": pixel_seconds,
+        })
+        print(f"  [coarse/endpoint] thr={threshold:5.2f}σ  events={count.item():>8d}  "
+              f"rate/fc={rate_hz / fc_hz:.4e}")
     return results
 
 
@@ -252,6 +321,10 @@ def main():
                         help="measurement frames for dt·fc ≈ 1e-5 (each frame is short)")
     parser.add_argument("--measure-frames-coarse", type=int, default=200,
                         help="measurement frames for dt·fc ≈ 0.5")
+    parser.add_argument("--endpoint-pixels", type=int, default=60000,
+                        help="pixels for the series without OU/FPT")
+    parser.add_argument("--endpoint-steps", type=int, default=10000,
+                        help="measured timesteps for the series without OU/FPT")
     parser.add_argument("--thresholds", type=str,
                         default="3.0,3.25,3.5,3.75,4.0,4.25,4.5,4.75,5.0,5.25,5.5,5.75,6.0,6.25")
     parser.add_argument("--photocurrent-a", type=float, default=1e-13,
@@ -341,25 +414,15 @@ def main():
         )
         all_results.extend(results_fine)
 
-    # --- Series 2: Coarse, OU endpoint only (green in the paper) ---
-    print("\n=== Series 2: dt·fc ≈ 0.5 (OU, endpoint only — no FPT) ===")
-    results_green = run_sweep(
-        thresholds_sigma=thresholds,
-        dt_us=dt_coarse,
-        frame_us=frame_us_coarse,
-        warmup_frames=args.warmup_frames,
-        measure_frames=args.measure_frames_coarse,
-        pixels=args.pixels,
-        ou_noise=True,
-        stochastic_events=False,
-        photocurrent_a=args.photocurrent_a,
-        dark_current_a=args.dark_current_a,
-        refractory_us=args.refractory_us,
-        seed=args.seed + 1000,
-        sigma_v=sigma_v, tau_s=tau_s, fc_hz=fc_hz,
-        threshold_gain=threshold_gain,
-        device=device,
-        label="coarse/OU-endpoint",
+    # --- Series 2: Coarse, no OU/FPT (green in the paper) ---
+    print("\n=== Series 2: dt·fc ≈ 0.5 (circuit noise, threshold checked once per step) ===")
+    results_green = run_endpoint_sweep(
+        thresholds_sigma=thresholds, dt_us=dt_coarse,
+        warmup_steps=100, measure_steps=args.endpoint_steps,
+        pixels=args.endpoint_pixels,
+        photocurrent_a=args.photocurrent_a, dark_current_a=args.dark_current_a,
+        seed=args.seed + 1000, sigma_v=sigma_v, fc_hz=fc_hz,
+        threshold_gain=threshold_gain, device=device,
     )
     all_results.extend(results_green)
 
@@ -420,7 +483,7 @@ def main():
     zero_floor = 1e-8
     for results, color, label_suffix in [
         (results_fine if not args.skip_fine else [], "tab:orange", "dt·fc ≈ 1e-5, no OU/FPT"),
-        (results_green, "tab:green", "dt·fc ≈ 0.5, no OU/FPT"),
+        (results_green, "tab:green", "dt·fc ≈ 0.5, no OU, threshold checked once per step"),
         (results_blue, "tab:blue", "dt·fc ≈ 0.5, OU+FPT"),
     ]:
         if not results:
@@ -438,7 +501,7 @@ def main():
     ax.set_xlabel("Threshold (relative to σ)", fontsize=12)
     ax.set_ylabel("Event rate (relative to f_c)", fontsize=12)
     ax.set_title(
-        f"Graca Fig. 6A reproduction — {args.pixels} pixels, "
+        f"Graca Fig. 6A reproduction — "
         f"total current {total_current*1e15:.0f} fA",
         fontsize=13,
     )
@@ -448,10 +511,12 @@ def main():
 
     measure_fine_s = args.measure_frames_fine * frame_us_fine * 1e-6
     measure_coarse_s = args.measure_frames_coarse * frame_us_coarse * 1e-6
+    fine_note = "" if args.skip_fine else f"Fine: {args.pixels} px × {measure_fine_s:.2f} s | "
+    endpoint_s = args.endpoint_steps * dt_coarse * 1e-6
     footer = (
-        f"Fine: {args.measure_frames_fine} frames × {frame_us_fine} µs = {measure_fine_s:.2f} s per pixel | "
-        f"Coarse: {args.measure_frames_coarse} frames × {frame_us_coarse} µs = {measure_coarse_s:.2f} s per pixel | "
-        f"Warmup: {args.warmup_frames} frames | "
+        f"{fine_note}OU+FPT: {args.pixels} px × {measure_coarse_s:.1f} s | "
+        f"Once per step: {args.endpoint_pixels} px × {endpoint_s:.0f} s, "
+        f"reference moves by one threshold per event | "
         f"Hollow ▽ = zero events"
     )
     fig.text(0.5, 0.01, footer, ha="center", fontsize=8)
